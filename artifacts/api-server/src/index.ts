@@ -8,6 +8,7 @@ import { seedDashboardAdmin } from "./routes/dashboard-auth";
 import { sql, and, eq, isNull, isNotNull, lt } from "drizzle-orm";
 import { db, pushTokensTable, appSettingsTable } from "@workspace/db";
 import { sendPushToToken } from "./lib/sendPushNotification";
+import { startJivnSweep } from "./lib/jivnForward";
 
 const rawPort = process.env["PORT"];
 
@@ -387,6 +388,7 @@ runMigrationsAndSeed()
       }
 
       logger.info({ port }, "Server listening");
+      startJivnSweep();
 
       schedule(
         "0 0 * * *",

@@ -3,6 +3,7 @@ import { db, ordersTable, menuItemsTable, appSettingsTable, orderDriverAssignmen
 import { eq, desc, gte, lt, count, and, ne, inArray, isNotNull, sql } from "drizzle-orm";
 import { sendPushToCashiers, sendPushToToken, sendPushToDriver } from "../lib/sendPushNotification.js";
 import { sendSms } from "../lib/sendSms.js";
+import { forwardOrderToJivn } from "../lib/jivnForward.js";
 import { z } from "zod";
 import { processReferralReward } from "./referrals.js";
 import { isValidExplicitChickenSizeSelection } from "../lib/explicitChickenSizes.js";
@@ -446,6 +447,9 @@ router.post("/orders", async (req, res) => {
     sound: "default",
     data: { orderId: String(order.id) },
   });
+
+  // إرسال نسخة من الطلب إلى كاشير چڤن (لا يؤثر على الطلب؛ يعمل فقط إذا ضُبط JIVN_API_URL و JIVN_API_KEY)
+  forwardOrderToJivn(order);
 });
 
 // ── GET /orders/assignments  (batch — all active assignments) ─────────────────
