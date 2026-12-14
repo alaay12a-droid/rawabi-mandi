@@ -276,6 +276,7 @@ export const dashboardUsersTable = pgTable("dashboard_users", {
   id: serial("id").primaryKey(),
   username: text("username").notNull().unique(),
   passwordHash: text("password_hash").notNull(),
+  email: text("email"),
   role: text("role").notNull().default("employee"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });

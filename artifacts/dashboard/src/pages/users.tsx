@@ -23,6 +23,7 @@ interface Branch {
 interface ManagedUser {
   id: number;
   username: string;
+  email?: string | null;
   role: "admin" | "employee";
   branches: Branch[];
 }
@@ -30,12 +31,13 @@ interface ManagedUser {
 interface UserForm {
   id?: number;
   username: string;
+  email: string;
   password: string;
   role: "admin" | "employee";
   branchIds: number[];
 }
 
-const emptyForm = (): UserForm => ({ username: "", password: "", role: "employee", branchIds: [] });
+const emptyForm = (): UserForm => ({ username: "", email: "", password: "", role: "employee", branchIds: [] });
 
 function BranchBadges({ branch }: { branch: Branch }) {
   return (
@@ -95,7 +97,7 @@ export default function Users() {
   };
 
   const openEdit = (user: ManagedUser) => {
-    setForm({ id: user.id, username: user.username, password: "", role: user.role, branchIds: user.branches.map(branch => branch.id) });
+    setForm({ id: user.id, username: user.username, email: user.email ?? "", password: "", role: user.role, branchIds: user.branches.map(branch => branch.id) });
     setFormError("");
     setDialogOpen(true);
   };
@@ -111,6 +113,7 @@ export default function Users() {
 
   const handleSave = async () => {
     if (!form.username.trim()) { setFormError("اسم المستخدم مطلوب"); return; }
+    if (form.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(form.email.trim())) { setFormError("البريد الإلكتروني غير صحيح"); return; }
     if (!form.id && form.password.length < 8) { setFormError("كلمة المرور يجب أن تكون 8 أحرف على الأقل"); return; }
     if (form.id && form.password && form.password.length < 8) { setFormError("كلمة المرور يجب أن تكون 8 أحرف على الأقل"); return; }
     setSaving(true);
@@ -118,14 +121,14 @@ export default function Users() {
     const branchIds = form.role === "admin" ? [] : form.branchIds;
     try {
       if (form.id) {
-        const payload: { username: string; role: "admin" | "employee"; branchIds: number[]; password?: string } = {
-          username: form.username.trim(), role: form.role, branchIds,
+        const payload: { username: string; email: string; role: "admin" | "employee"; branchIds: number[]; password?: string } = {
+          username: form.username.trim(), email: form.email.trim(), role: form.role, branchIds,
         };
         if (form.password) payload.password = form.password;
         await apiPut(`/dashboard/users/${form.id}`, payload);
         toast({ title: "تم تعديل المستخدم" });
       } else {
-        await apiPost("/dashboard/users", { username: form.username.trim(), password: form.password, role: form.role, branchIds });
+        await apiPost("/dashboard/users", { username: form.username.trim(), email: form.email.trim(), password: form.password, role: form.role, branchIds });
         toast({ title: "تمت إضافة المستخدم" });
       }
       setDialogOpen(false);
@@ -211,6 +214,7 @@ export default function Users() {
           <DialogHeader><DialogTitle>{form.id ? "تعديل المستخدم" : "إضافة مستخدم جديد"}</DialogTitle></DialogHeader>
           <div className="space-y-4 py-2">
             <div className="space-y-1"><Label>اسم المستخدم <span className="text-destructive">*</span></Label><Input value={form.username} onChange={event => setForm(current => ({ ...current, username: event.target.value }))} autoComplete="username" /></div>
+            <div className="space-y-1"><Label>البريد الإلكتروني (لاستعادة الحساب)</Label><Input type="email" dir="ltr" value={form.email} onChange={event => setForm(current => ({ ...current, email: event.target.value }))} autoComplete="off" placeholder="name@example.com" /></div>
             <div className="space-y-1"><Label>كلمة المرور {form.id ? <span className="text-muted-foreground">(اتركها فارغة للاحتفاظ بها)</span> : <span className="text-destructive">*</span>}</Label><Input type="password" value={form.password} minLength={8} onChange={event => setForm(current => ({ ...current, password: event.target.value }))} autoComplete="new-password" /><p className="text-xs text-muted-foreground">8 أحرف على الأقل.</p></div>
             <div className="space-y-2">
               <Label>الدور <span className="text-destructive">*</span></Label>

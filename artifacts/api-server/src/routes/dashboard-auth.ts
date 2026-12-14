@@ -3,18 +3,10 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { db } from "@workspace/db";
 import { branchesTable, dashboardUserBranchesTable, dashboardUsersTable } from "@workspace/db/schema";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { logger } from "../lib/logger";
-import { sendPinOtpEmail } from "../lib/sendEmail";
-
-interface OtpEntry { code: string; expiry: number; attempts: number; lastRequest: number; }
-const otpStore = new Map<string, OtpEntry>();
-const OTP_RATE_LIMIT_MS = 60_000;
-const OTP_MAX_ATTEMPTS = 5;
-
-function generateOtp(): string {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-}
+import { isEmailConfigured, sendAccountRecoveryEmail } from "../lib/sendEmail";
+import { createAccountRecovery } from "../lib/accountRecovery";
 
 const router = Router();
 
@@ -139,10 +131,16 @@ router.post("/dashboard/auth/login", async (req, res) => {
     return;
   }
 
-  let user: typeof dashboardUsersTable.$inferSelect | undefined;
+  let user: Omit<typeof dashboardUsersTable.$inferSelect, "email"> | undefined;
   try {
     const rows = await db
-      .select()
+      .select({
+        id: dashboardUsersTable.id,
+        username: dashboardUsersTable.username,
+        passwordHash: dashboardUsersTable.passwordHash,
+        role: dashboardUsersTable.role,
+        createdAt: dashboardUsersTable.createdAt,
+      })
       .from(dashboardUsersTable)
       .where(eq(dashboardUsersTable.username, username))
       .limit(1);
@@ -220,72 +218,45 @@ router.get("/dashboard/auth/admin-info", async (req, res) => {
   res.json({ username: user.username, role: user.role });
 });
 
+// ── استعادة الحساب: رمز إلى البريد المسجّل ثم اسم المستخدم أو كلمة مرور جديدة (المنطق في lib/accountRecovery.ts) ──
+const recovery = createAccountRecovery({
+  isEmailConfigured,
+  findByEmail: async (email) => {
+    const [u] = await db.select({ id: dashboardUsersTable.id, username: dashboardUsersTable.username })
+      .from(dashboardUsersTable).where(sql`lower(${dashboardUsersTable.email}) = ${email}`).limit(1);
+    return u ?? null;
+  },
+  sendCode: sendAccountRecoveryEmail,
+  hashPassword: (password) => bcrypt.hash(password, 12),
+  savePassword: async (userId, passwordHash) => {
+    await db.update(dashboardUsersTable).set({ passwordHash }).where(eq(dashboardUsersTable.id, userId));
+  },
+  log: logger,
+});
+
+// عنوان العميل لحدود الاستعادة. خلف Render يكون req.ip هو عنوان الوسيط لكل الناس، فنأخذ آخر عنوان في X-Forwarded-For
+// (يضيفه الوسيط نفسه ولا يستطيع العميل تزويره). لا نغيّر إعداد trust proxy العام حتى لا نمس بقية النظام.
+function recoveryClientIp(req: Parameters<RequestHandler>[0]): string {
+  const xff = req.get("x-forwarded-for");
+  const last = xff ? xff.split(",").pop()?.trim() : "";
+  return last || req.ip || "";
+}
+
 router.post("/dashboard/auth/forgot-password", async (req, res) => {
-  const key = "admin-reset";
-  const existing = otpStore.get(key);
-  if (existing && Date.now() - existing.lastRequest < OTP_RATE_LIMIT_MS) {
-    res.status(429).json({ error: "انتظر دقيقة قبل طلب رمز جديد" });
-    return;
-  }
-  const code = generateOtp();
-  otpStore.set(key, { code, expiry: Date.now() + 10 * 60 * 1000, attempts: 0, lastRequest: Date.now() });
-  try {
-    await sendPinOtpEmail(code);
-    req.log.info("Reset OTP email sent successfully");
-    res.json({ ok: true });
-  } catch (e) {
-    // Clear the OTP so rate-limit doesn't block the next attempt
-    otpStore.delete(key);
-    const errMsg = e instanceof Error ? e.message : String(e);
-    req.log.error({ err: e, message: errMsg }, "Failed to send reset OTP email");
-    res.status(500).json({ error: `فشل إرسال البريد: ${errMsg}` });
-  }
+  const r = await recovery.start((req.body as { email?: unknown } | undefined)?.email, recoveryClientIp(req));
+  res.status(r.status).json(r.body);
+});
+
+router.post("/dashboard/auth/recover-username", async (req, res) => {
+  const b = (req.body ?? {}) as { email?: unknown; code?: unknown };
+  const r = await recovery.recoverUsername(b.email, b.code, recoveryClientIp(req));
+  res.status(r.status).json(r.body);
 });
 
 router.post("/dashboard/auth/reset-password", async (req, res) => {
-  const { code, newPassword } = req.body as { code?: string; newPassword?: string };
-  if (!code || !newPassword) {
-    res.status(400).json({ error: "الرمز وكلمة المرور الجديدة مطلوبان" });
-    return;
-  }
-
-  const entry = otpStore.get("admin-reset");
-  if (!entry || Date.now() > entry.expiry) {
-    res.status(400).json({ error: "الرمز غير صحيح أو منتهي الصلاحية" });
-    return;
-  }
-  if (entry.attempts >= OTP_MAX_ATTEMPTS) {
-    otpStore.delete("admin-reset");
-    res.status(400).json({ error: "تم تجاوز عدد المحاولات، اطلب رمزاً جديداً" });
-    return;
-  }
-  if (entry.code !== code) {
-    entry.attempts++;
-    res.status(400).json({ error: "الرمز غير صحيح" });
-    return;
-  }
-
-  otpStore.delete("admin-reset");
-
-  const [admin] = await db
-    .select({ id: dashboardUsersTable.id })
-    .from(dashboardUsersTable)
-    .where(eq(dashboardUsersTable.role, "admin"))
-    .limit(1);
-
-  if (!admin) {
-    res.status(404).json({ error: "المستخدم غير موجود" });
-    return;
-  }
-
-  const passwordHash = await bcrypt.hash(newPassword, 12);
-  await db
-    .update(dashboardUsersTable)
-    .set({ passwordHash })
-    .where(eq(dashboardUsersTable.id, admin.id));
-
-  req.log.info("Dashboard admin password reset successfully");
-  res.json({ ok: true });
+  const b = (req.body ?? {}) as { email?: unknown; code?: unknown; newPassword?: unknown };
+  const r = await recovery.resetPassword(b.email, b.code, b.newPassword, recoveryClientIp(req));
+  res.status(r.status).json(r.body);
 });
 
 export async function seedDashboardAdmin(): Promise<void> {
@@ -311,6 +282,15 @@ export async function seedDashboardAdmin(): Promise<void> {
       .set({ passwordHash, username: adminUsername })
       .where(eq(dashboardUsersTable.id, existing.id));
     logger.info({ username: adminUsername }, "Dashboard admin password synced from env var");
+    const adminEmail = (process.env["ADMIN_EMAIL"] ?? "").trim().toLowerCase();
+    if (adminEmail) {
+      try {
+        await db.update(dashboardUsersTable).set({ email: adminEmail })
+          .where(and(eq(dashboardUsersTable.id, existing.id), isNull(dashboardUsersTable.email)));
+      } catch (e) {
+        logger.warn({ err: e }, "ADMIN_EMAIL could not be saved (is the email column added? is it used by another user?)");
+      }
+    }
     return;
   }
 

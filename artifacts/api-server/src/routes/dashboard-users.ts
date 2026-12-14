@@ -7,6 +7,9 @@ import { requireDashboardAdmin, type DashboardActor } from "./dashboard-auth";
 
 const router = Router();
 const roleSchema = z.enum(["admin", "employee"]);
+// البريد اختياري ويُستعمل لاستعادة الحساب فقط. نص فارغ أو null = بلا بريد.
+const emailSchema = z.union([z.string().trim().toLowerCase().email().max(254), z.literal("")]).nullable()
+  .transform((v) => (v ? v : null));
 const branchIdsSchema = z.array(z.number().int().positive()).refine(
   (ids) => new Set(ids).size === ids.length,
   "duplicate branch IDs",
@@ -16,12 +19,14 @@ const createSchema = z.object({
   password: z.string().min(8).max(256),
   role: roleSchema,
   branchIds: branchIdsSchema,
+  email: emailSchema.optional(),
 });
 const updateSchema = z.object({
   username: z.string().trim().min(1).max(100).optional(),
   password: z.string().min(8).max(256).optional(),
   role: roleSchema.optional(),
   branchIds: branchIdsSchema.optional(),
+  email: emailSchema.optional(),
 }).refine((value) => Object.keys(value).length > 0, "empty update");
 
 async function requireExistingBranches(branchIds: number[], tx: Pick<typeof db, "select"> = db): Promise<void> {
@@ -30,7 +35,7 @@ async function requireExistingBranches(branchIds: number[], tx: Pick<typeof db, 
   if (found.length !== branchIds.length) throw new Error("BRANCH_NOT_FOUND");
 }
 
-async function userResponse(user: Pick<typeof dashboardUsersTable.$inferSelect, "id" | "username" | "role" | "createdAt">) {
+async function userResponse(user: Pick<typeof dashboardUsersTable.$inferSelect, "id" | "username" | "email" | "role" | "createdAt">) {
   const memberships = await db
     .select({
       id: branchesTable.id,
@@ -64,6 +69,7 @@ router.get("/dashboard/users", requireDashboardAdmin, async (_req, res) => {
     .select({
       id: dashboardUsersTable.id,
       username: dashboardUsersTable.username,
+      email: dashboardUsersTable.email,
       role: dashboardUsersTable.role,
       createdAt: dashboardUsersTable.createdAt,
     })
@@ -82,9 +88,11 @@ router.post("/dashboard/users", requireDashboardAdmin, async (req, res) => {
         username: parsed.data.username,
         passwordHash,
         role: parsed.data.role,
+        email: parsed.data.email ?? null,
       }).returning({
         id: dashboardUsersTable.id,
         username: dashboardUsersTable.username,
+        email: dashboardUsersTable.email,
         role: dashboardUsersTable.role,
         createdAt: dashboardUsersTable.createdAt,
       });
@@ -97,7 +105,7 @@ router.post("/dashboard/users", requireDashboardAdmin, async (req, res) => {
     });
     res.status(201).json(await userResponse(user));
   } catch (error) {
-    if (isUniqueViolation(error)) { res.status(409).json({ error: "اسم المستخدم مستخدم بالفعل" }); return; }
+    if (isUniqueViolation(error)) { res.status(409).json({ error: "اسم المستخدم أو البريد مستخدم بالفعل" }); return; }
     if (error instanceof Error && error.message === "BRANCH_NOT_FOUND") { res.status(400).json({ error: "فرع غير موجود" }); return; }
     throw error;
   }
@@ -119,14 +127,16 @@ router.put("/dashboard/users/:id", requireDashboardAdmin, async (req, res) => {
       const changes: Partial<typeof dashboardUsersTable.$inferInsert> = {};
       if (parsed.data.username !== undefined) changes.username = parsed.data.username;
       if (parsed.data.role !== undefined) changes.role = parsed.data.role;
+      if (parsed.data.email !== undefined) changes.email = parsed.data.email;
       if (parsed.data.password !== undefined) changes.passwordHash = await bcrypt.hash(parsed.data.password, 12);
       const updated = Object.keys(changes).length > 0
         ? (await tx.update(dashboardUsersTable).set(changes).where(eq(dashboardUsersTable.id, id)).returning({
-            id: dashboardUsersTable.id, username: dashboardUsersTable.username, role: dashboardUsersTable.role, createdAt: dashboardUsersTable.createdAt,
+            id: dashboardUsersTable.id, username: dashboardUsersTable.username, email: dashboardUsersTable.email, role: dashboardUsersTable.role, createdAt: dashboardUsersTable.createdAt,
           }))[0]
         : {
             id: existing.id,
             username: existing.username,
+            email: existing.email,
             role: existing.role,
             createdAt: existing.createdAt,
           };
@@ -140,7 +150,7 @@ router.put("/dashboard/users/:id", requireDashboardAdmin, async (req, res) => {
     });
     res.json(await userResponse(user));
   } catch (error) {
-    if (isUniqueViolation(error)) { res.status(409).json({ error: "اسم المستخدم مستخدم بالفعل" }); return; }
+    if (isUniqueViolation(error)) { res.status(409).json({ error: "اسم المستخدم أو البريد مستخدم بالفعل" }); return; }
     if (error instanceof Error && error.message === "BRANCH_NOT_FOUND") { res.status(400).json({ error: "فرع غير موجود" }); return; }
     if (error instanceof Error && error.message === "USER_NOT_FOUND") { res.status(404).json({ error: "المستخدم غير موجود" }); return; }
     if (error instanceof Error && error.message === "LAST_ADMIN") { res.status(400).json({ error: "لا يمكن تخفيض آخر مشرف" }); return; }

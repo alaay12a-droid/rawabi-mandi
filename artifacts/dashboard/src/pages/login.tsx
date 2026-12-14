@@ -27,10 +27,10 @@ const loginSchema = z.object({
 
 const resetSchema = z.object({
   code: z.string().length(6, "الرمز 6 أرقام"),
-  newPassword: z.string().min(6, "كلمة المرور 6 أحرف على الأقل"),
+  newPassword: z.string().min(8, "كلمة المرور 8 أحرف على الأقل"),
 });
 
-type Step = "login" | "otp";
+type Step = "login" | "email" | "otp";
 
 export default function Login() {
   const [, setLocation] = useLocation();
@@ -45,6 +45,10 @@ export default function Login() {
   // Local state for OTP code — completely independent from FormControl/Slot
   const [codeInput, setCodeInput] = useState("");
   const [codeError, setCodeError] = useState("");
+  // استعادة الحساب: البريد المسجّل، واسم المستخدم الذي يظهر بعد التحقق من الرمز
+  const [recoveryEmail, setRecoveryEmail] = useState("");
+  const [foundUsername, setFoundUsername] = useState("");
+  const [showingUsername, setShowingUsername] = useState(false);
 
   const { mutate: login, isPending } = useDashboardLogin();
 
@@ -94,6 +98,8 @@ export default function Login() {
     try {
       const res = await fetch(`${apiBase}/api/dashboard/auth/forgot-password`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: recoveryEmail.trim() }),
         signal: controller.signal,
       });
       clearTimeout(timer);
@@ -104,7 +110,8 @@ export default function Login() {
       setStep("otp");
       setCodeInput("");
       setCodeError("");
-      toast({ title: "تم الإرسال", description: "تحقق من بريدك الإلكتروني للحصول على الرمز" });
+      setFoundUsername("");
+      toast({ title: "تم الطلب", description: "إذا كان البريد مسجّلاً فسيصلك الرمز خلال لحظات" });
     } catch (err) {
       clearTimeout(timer);
       const msg =
@@ -126,8 +133,8 @@ export default function Login() {
     setCodeError("");
 
     const newPassword = resetForm.getValues("newPassword");
-    if (newPassword.length < 6) {
-      resetForm.setError("newPassword", { message: "كلمة المرور 6 أحرف على الأقل" });
+    if (newPassword.length < 8) {
+      resetForm.setError("newPassword", { message: "كلمة المرور 8 أحرف على الأقل" });
       return;
     }
 
@@ -137,13 +144,14 @@ export default function Login() {
       const res = await fetch(`${apiBase}/api/dashboard/auth/reset-password`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: codeInput, newPassword }),
+        body: JSON.stringify({ email: recoveryEmail.trim(), code: codeInput, newPassword }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "خطأ");
       toast({ title: "تم تغيير كلمة المرور بنجاح" });
       setStep("login");
       setCodeInput("");
+      setFoundUsername("");
       resetForm.reset();
     } catch (e: unknown) {
       toast({
@@ -153,6 +161,35 @@ export default function Login() {
       });
     } finally {
       setResettingPw(false);
+    }
+  }
+
+  async function handleShowUsername() {
+    if (codeInput.length !== 6) {
+      setCodeError("الرمز 6 أرقام");
+      return;
+    }
+    setCodeError("");
+    setShowingUsername(true);
+    const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
+    try {
+      const res = await fetch(`${apiBase}/api/dashboard/auth/recover-username`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: recoveryEmail.trim(), code: codeInput }),
+      });
+      const data = await res.json() as { error?: string; username?: string };
+      if (!res.ok) throw new Error(data.error ?? "خطأ");
+      setFoundUsername(data.username ?? "");
+    } catch (e: unknown) {
+      setFoundUsername("");
+      toast({
+        title: "تعذّر عرض اسم المستخدم",
+        description: e instanceof Error ? e.message : "الرمز غير صحيح أو منتهي الصلاحية",
+        variant: "destructive",
+      });
+    } finally {
+      setShowingUsername(false);
     }
   }
 
@@ -169,7 +206,7 @@ export default function Login() {
             className="mx-auto h-24 w-auto object-contain"
           />
           <CardTitle className="text-2xl font-bold">
-            {step === "login" ? "لوحة تحكم المطعم" : "إعادة تعيين كلمة المرور"}
+            {step === "login" ? "لوحة تحكم المطعم" : "استعادة الحساب"}
           </CardTitle>
         </CardHeader>
 
@@ -240,19 +277,62 @@ export default function Login() {
                 <div className="text-center">
                   <button
                     type="button"
-                    onClick={handleForgotPassword}
-                    disabled={sendingOtp}
-                    className="text-sm text-muted-foreground hover:text-primary transition-colors disabled:opacity-50"
+                    onClick={() => { setRecoveryEmail(""); setStep("email"); }}
+                    className="text-sm text-muted-foreground hover:text-primary transition-colors"
                   >
-                    {sendingOtp ? "جارٍ الإرسال..." : "نسيت كلمة المرور؟"}
+                    نسيت اسم المستخدم أو كلمة المرور؟
                   </button>
                 </div>
               </form>
             </Form>
+          ) : step === "email" ? (
+            <div className="space-y-6">
+              <p className="text-sm text-muted-foreground text-center">
+                اكتب البريد الإلكتروني المسجّل لحسابك، وسنرسل إليه رمز تحقق من 6 أرقام
+              </p>
+              <div className="space-y-2">
+                <label htmlFor="recovery-email" className="text-sm font-medium text-right block">
+                  البريد الإلكتروني
+                </label>
+                <Input
+                  id="recovery-email"
+                  type="email"
+                  inputMode="email"
+                  dir="ltr"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  autoComplete="email"
+                  spellCheck={false}
+                  placeholder="name@example.com"
+                  value={recoveryEmail}
+                  onChange={(e) => setRecoveryEmail(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter" && recoveryEmail.trim() && !sendingOtp) handleForgotPassword(); }}
+                  className="h-12"
+                />
+              </div>
+              <Button
+                type="button"
+                onClick={handleForgotPassword}
+                className="w-full h-12 text-lg font-bold"
+                disabled={sendingOtp || !recoveryEmail.trim()}
+              >
+                {sendingOtp ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : "إرسال الرمز"}
+              </Button>
+              <div className="text-center">
+                <button
+                  type="button"
+                  onClick={() => setStep("login")}
+                  className="text-sm text-muted-foreground hover:text-primary transition-colors flex items-center gap-1 mx-auto"
+                >
+                  <ArrowRight className="h-4 w-4" />
+                  العودة لتسجيل الدخول
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="space-y-6">
               <p className="text-sm text-muted-foreground text-center">
-                أُرسل رمز تحقق من 6 أرقام إلى بريدك الإلكتروني — صالح لمدة 10 دقائق
+                إذا كان البريد مسجّلاً فقد أُرسل إليه رمز تحقق من 6 أرقام — صالح لمدة 10 دقائق
               </p>
 
               {/* OTP field — plain native input, no FormControl/Slot wrapper */}
@@ -303,6 +383,24 @@ export default function Login() {
                 {codeError && (
                   <p className="text-sm font-medium text-destructive text-right">
                     {codeError}
+                  </p>
+                )}
+              </div>
+
+              {/* اسم المستخدم: يظهر بعد التحقق من الرمز، ولا يستهلك الرمز */}
+              <div className="space-y-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleShowUsername}
+                  className="w-full h-11"
+                  disabled={showingUsername}
+                >
+                  {showingUsername ? <Loader2 className="mr-2 h-5 w-5 animate-spin" /> : "عرض اسم المستخدم"}
+                </Button>
+                {foundUsername && (
+                  <p className="text-center text-sm" role="status">
+                    اسم المستخدم: <span dir="ltr" className="font-bold">{foundUsername}</span>
                   </p>
                 )}
               </div>
@@ -360,6 +458,7 @@ export default function Login() {
                     setStep("login");
                     setCodeInput("");
                     setCodeError("");
+                    setFoundUsername("");
                   }}
                   className="text-sm text-muted-foreground hover:text-primary transition-colors flex items-center gap-1 mx-auto"
                 >

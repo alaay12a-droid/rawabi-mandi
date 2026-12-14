@@ -30,3 +30,31 @@ export async function sendPinOtpEmail(code: string): Promise<void> {
 
   if (error) throw new Error(error.message);
 }
+
+
+// ── استعادة الحساب (لوحة التحكم): رمز تحقق إلى بريد المستخدم نفسه ─────────────────────────────
+// دالة الـ PIN أعلاه لم تتغير. المرسل من RESEND_FROM إن وُجد، وإلا المرسل التجريبي (يرسل لبريد حساب Resend فقط).
+export function isEmailConfigured(): boolean {
+  const k = process.env.RESEND_API_KEY;
+  return !!k && k !== "none";
+}
+
+export async function sendAccountRecoveryEmail(to: string, code: string): Promise<void> {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey || apiKey === "none") throw new Error("RESEND_API_KEY غير مضبوط");
+  const resend = new Resend(apiKey);
+  const from = (process.env.RESEND_FROM ?? "").trim() || "روابي المندي <onboarding@resend.dev>";
+  const html = `
+    <div dir="rtl" style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:24px;background:#1A0A00;border-radius:12px;color:#F5E6D0">
+      <h2 style="color:#E8920C;text-align:center">🔐 روابي المندي</h2>
+      <p style="font-size:15px;text-align:center">استعادة حساب لوحة التحكم</p>
+      <div style="background:#2A1800;border:2px solid #E8920C;border-radius:12px;padding:20px;text-align:center;margin:20px 0">
+        <p style="font-size:13px;color:#C9A86C;margin:0 0 10px">رمز التحقق</p>
+        <span style="font-size:36px;font-weight:bold;color:#E8920C;letter-spacing:10px">${code}</span>
+        <p style="font-size:12px;color:#9A7A5A;margin:12px 0 0">صالح لمدة 10 دقائق فقط</p>
+      </div>
+      <p style="font-size:12px;color:#9A7A5A;text-align:center">إذا لم تطلب هذا الرمز، تجاهل هذا البريد ولا تشاركه مع أحد.</p>
+    </div>`;
+  const { error } = await resend.emails.send({ from, to, subject: `${code} — رمز استعادة الحساب | روابي المندي`, html });
+  if (error) throw new Error(error.message);
+}
