@@ -24,6 +24,7 @@ const PAGE_TITLES: Record<string, string> = {
   "/auth-diagnostics":  "تشخيص المصادقة",
   "/branches":          "إدارة الفروع",
   "/users":             "إدارة المستخدمين",
+  "/sms-settings":      "الرسائل النصية والتحقق OTP",
 };
 
 export function Layout({ children, fullWidth = false }: LayoutProps) {

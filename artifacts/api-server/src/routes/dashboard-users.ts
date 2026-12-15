@@ -57,7 +57,11 @@ async function userResponse(user: Pick<typeof dashboardUsersTable.$inferSelect, 
 }
 
 function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "23505";
+  // drizzle يلفّ خطأ postgres داخل error.cause، فنفحص الطبقتين
+  for (let e: unknown = error, i = 0; typeof e === "object" && e !== null && i < 4; e = (e as { cause?: unknown }).cause, i++) {
+    if ("code" in e && (e as { code?: unknown }).code === "23505") return true;
+  }
+  return false;
 }
 
 function actorFromResponse(res: { locals: Record<string, unknown> }): DashboardActor {

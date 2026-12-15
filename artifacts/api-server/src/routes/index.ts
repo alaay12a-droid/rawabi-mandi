@@ -25,6 +25,7 @@ import referralsRouter from "./referrals";
 import appVersionRouter from "./app-version";
 import branchesRouter from "./branches";
 import dashboardUsersRouter from "./dashboard-users";
+import dashboardSmsRouter from "./dashboard-sms";
 import branchResolvePreviewRouter from "./branch-resolve-preview";
 
 const router: IRouter = Router();
@@ -56,5 +57,6 @@ router.use(appVersionRouter);
 router.use(branchesRouter);
 router.use(branchResolvePreviewRouter);
 router.use(dashboardUsersRouter);
+router.use(dashboardSmsRouter);
 
 export default router;

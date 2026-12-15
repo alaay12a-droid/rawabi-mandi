@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, appSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
+import { smsAdminGuard } from "./sms-guard";
 
 const router = Router();
 
@@ -212,7 +213,7 @@ router.get("/sms-settings", async (_req, res) => {
   });
 });
 
-router.put("/sms-settings", async (req, res) => {
+router.put("/sms-settings", smsAdminGuard("settings"), async (req, res) => {
   const schema = z.object({
     enabled:  z.boolean().optional(),
     apiKey:   z.string().optional(),
@@ -256,7 +257,7 @@ router.post("/sms/send-otp", async (req, res) => {
     // Dev mode: generate code locally for testing (no real SMS sent)
     const code = String(Math.floor(1000 + Math.random() * 9000));
     await storeOtp(phone, code);
-    req.log.warn({ phone, code }, "SMS OTP dev-mode: no API key configured — code stored in DB but not sent");
+    req.log.warn({ phone }, "SMS OTP dev-mode: no API key configured — code stored in DB but not sent");
     res.json({ ok: true, devCode: code, otpLength: 4 });
     return;
   }
@@ -307,7 +308,7 @@ router.post("/sms/verify-otp", async (req, res) => {
   // Authentica verifies on their side
   if (provider === "authentica") {
     if (!apiKey) { res.status(400).json({ error: "لم يتم إعداد API Key" }); return; }
-    req.log.info({ phone, code: parsed.data.code }, "Calling Authentica verify-otp");
+    req.log.info({ phone }, "Calling Authentica verify-otp");
     const { verified, response } = await verifyViaAuthentica(apiKey, phone, parsed.data.code);
     if (verified) {
       req.log.info({ phone }, "Authentica verify-otp OK");
@@ -334,7 +335,7 @@ router.post("/sms/verify-otp", async (req, res) => {
     return;
   }
   if (entry.code !== parsed.data.code) {
-    req.log.warn({ phone, submitted: parsed.data.code }, "verify-otp: wrong code");
+    req.log.warn({ phone }, "verify-otp: wrong code");
     res.status(400).json({ error: "الرمز غير صحيح" });
     return;
   }
@@ -354,7 +355,7 @@ router.post("/sms/mark-verified", async (req, res) => {
   res.json({ ok: true });
 });
 
-router.post("/sms/test", async (req, res) => {
+router.post("/sms/test", smsAdminGuard("test"), async (req, res) => {
   const parsed = z.object({ phone: z.string().min(9) }).safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: "رقم غير صحيح" }); return; }
 

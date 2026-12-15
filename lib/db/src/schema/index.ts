@@ -355,3 +355,16 @@ export const dashboardUserBranchesTable = pgTable("dashboard_user_branches", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 export type DashboardUserBranch = typeof dashboardUserBranchesTable.$inferSelect;
+
+// سجل عمليات إرسال رموز التحقق (Tawked) من لوحة التحكم — بلا رموز ولا مفاتيح (migrations/phase12_sms_send_log.sql)
+export const smsSendLogTable = pgTable("sms_send_log", {
+  id: serial("id").primaryKey(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  purpose: text("purpose").notNull(),
+  phoneMasked: text("phone_masked"),
+  status: text("status").notNull(),
+  errorCode: text("error_code"),
+  providerRef: text("provider_ref"),
+  actorUserId: integer("actor_user_id"),
+});
+export type SmsSendLog = typeof smsSendLogTable.$inferSelect;

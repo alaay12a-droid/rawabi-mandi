@@ -13,7 +13,8 @@
     "test:branch-resolver": "tsx scripts/test-branch-resolver.mts",
     "test:order-branch-assignment": "tsx scripts/test-order-branch-assignment.mts",
     "test:driver-dispatch": "tsx scripts/test-driver-dispatch.mts",
-    "test:account-recovery": "node --experimental-strip-types scripts/test-account-recovery.mts"
+    "test:account-recovery": "node --experimental-strip-types scripts/test-account-recovery.mts",
+    "test:tawked": "tsx --test scripts/test-tawked.mts scripts/test-tawked-persistence.mts"
   },
   "dependencies": {
     "@google-cloud/storage": "^7.19.0",

@@ -8,6 +8,7 @@ export const logger = pino({
     "req.headers.authorization",
     "req.headers.cookie",
     "res.headers['set-cookie']",
+    "apiKey", "otp", "*.apiKey", "*.otp", "*.password", "*.newPassword",
   ],
   ...(isProduction
     ? {}

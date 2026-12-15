@@ -19,6 +19,7 @@ import PrivacyPolicy from "@/pages/privacy-policy";
 import DriverRankings from "@/pages/driver-rankings";
 import Branches from "@/pages/branches";
 import Users from "@/pages/users";
+import SmsSettings from "@/pages/sms-settings";
 import { setBaseUrl } from "@workspace/api-client-react";
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
@@ -75,6 +76,9 @@ function Router() {
       </Route>
       <Route path="/users">
         <Layout><Users /></Layout>
+      </Route>
+      <Route path="/sms-settings">
+        <Layout><SmsSettings /></Layout>
       </Route>
       <Route component={NotFound} />
     </Switch>

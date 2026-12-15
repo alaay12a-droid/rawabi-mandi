@@ -179,6 +179,17 @@ export default function Home() {
       badge: null,
       badgeColor: "",
     }] : []),
+    ...(currentUser?.role === "admin" ? [{
+      href: "/sms-settings",
+      icon: Bell,
+      title: "الرسائل النصية OTP",
+      desc: "ربط Tawked وإرسال رموز التحقق وسجل العمليات",
+      accent: "from-sky-500 to-sky-600",
+      bg: "bg-sky-50 hover:bg-sky-100 border-sky-200",
+      iconBg: "bg-sky-600",
+      badge: null,
+      badgeColor: "",
+    }] : []),
   ].filter(card => card.href !== "/branches" || currentUser?.role === "admin");
 
   return (
