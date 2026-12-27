@@ -77,6 +77,7 @@ async function run() {
         available: true,
       };
       else if (url.endsWith('/api/orders/41/assign-driver')) data = { driverId: body.driverId, status: 'assigned' };
+      else if (url.endsWith('/api/orders/41/auto-assign-driver')) data = { ok: true, driverId: 9, driverName: 'مندوب' };
       else if (url.includes('/messages/order/')) data = [
         { id: 1, driverId: null, text: 'رسالة العميل' },
         { id: 2, driverId: 9, text: 'محادثة المندوب' },
@@ -101,10 +102,15 @@ async function run() {
   const assignmentRequest = calls.find(call => call.url.endsWith('/api/orders/41/assign-driver'));
   assert.equal(assignmentRequest.body.driverId, 9);
   await assert.rejects(apiModule.api.assignDriver('41', 'invalid'), /غير صالح/);
+  const autoCall = await apiModule.api.autoAssignDriver('41');
+  assert.equal(autoCall.ok, true);
+  const autoReq = calls.find(call => call.url.endsWith('/api/orders/41/auto-assign-driver'));
+  assert.equal(autoReq.method, 'POST', 'Uses the existing server auto-assign endpoint');
 
   const saved = [];
   const stateValues = [
-    { ...settings, autoPrint: true, keepAwake: true, soundEnabled: true },
+    { ...settings, autoPrint: true, keepAwake: true, soundEnabled: true,
+      orderSoundId: 'strong', orderSoundUri: null, orderSoundName: null, alertRepeatSec: -1, orderSoundVolume: 1 },
     { events: [], actions: [] }, true, 0, null, false,
   ];
   let stateIndex = 0;
@@ -119,7 +125,7 @@ async function run() {
   };
   const terminal = load('lib/TerminalContext.tsx', {
     react: { __esModule: true, default: react, ...react },
-    'react-native': { AppState: {}, ActivityIndicator: 'spinner', Pressable: 'button', Text: 'text', View: 'view' },
+    'react-native': { Alert: { alert() {} }, AppState: {}, ActivityIndicator: 'spinner', Pressable: 'button', Text: 'text', View: 'view' },
     expo: { requireOptionalNativeModule: () => null },
     '@tanstack/react-query': {
       useQueryClient: () => ({}),
@@ -128,6 +134,9 @@ async function run() {
     },
     './AuthContext': { useAuth: () => ({ user: { id: 1 } }) },
     './api': { api: {} }, './printer': {}, './sound': {}, './order-actions': orderActions,
+    './auto-assign': load('lib/auto-assign.ts', {}),
+    './work-hours': load('lib/work-hours.ts', {}),
+    './print-metrics': load('lib/print-metrics.ts', {}),
     './storage': { saveSettings: async value => saved.push(value) },
   });
   const runtime = terminal.TerminalProvider({ children: null }).props.value;
@@ -217,46 +226,391 @@ async function run() {
   });
   assert.equal(await unavailable.printOrder(order), false);
   assert(unavailable.getLastPrinterError().includes('Android'));
+  // ---- Order-sound engine: new-order detection, repeat, stop, no replay ----
+  const engineModule = load('lib/order-alerts.ts', {});
+  function makeEngine(initial = []) {
+    const log = { plays: 0, stops: 0, saved: [], intervals: [], cleared: 0, stored: [...initial] };
+    const timers = [];
+    const engine = engineModule.createOrderAlertEngine({
+      loadAlerted: async () => [...log.stored],
+      saveAlerted: async ids => { log.stored = [...ids]; log.saved.push([...ids]); },
+      play: () => { log.plays++; },
+      stop: () => { log.stops++; },
+      setInterval: (fn, ms) => { const t = { fn, ms, live: true }; timers.push(t); log.intervals.push(ms); return t; },
+      clearInterval: t => { if (t) { t.live = false; log.cleared++; } },
+    });
+    const tick = () => timers.filter(t => t.live).forEach(t => t.fn());
+    return { engine, log, tick, liveTimers: () => timers.filter(t => t.live) };
+  }
+  const on = { enabled: true, repeatSec: 10 };
+  {
+    const { engine, log, tick, liveTimers } = makeEngine();
+    await engine.sync([], on);
+    assert.equal(log.plays, 0, 'No pending orders: silent');
+    await engine.sync(['1'], on);
+    assert.equal(log.plays, 1, 'New order plays once immediately');
+    await engine.sync(['1'], on); await engine.sync(['1'], on); await engine.sync(['1'], on);
+    assert.equal(log.plays, 1, 'Repeated 5s polls of the same order must not replay the sound');
+    assert.deepEqual(log.intervals, [10000]);
+    tick(); tick();
+    assert.equal(log.plays, 3, 'Reminder every 10s while the order still waits');
+    await engine.sync(['1', '2'], on);
+    assert.equal(log.plays, 4, 'A second new order plays immediately');
+    assert.equal(liveTimers().length, 1, 'One timer only');
+    await engine.sync(['2'], on);
+    assert.equal(liveTimers().length, 1, 'Order 1 accepted, order 2 still waits: keep reminding');
+    const stopsBefore = log.stops;
+    await engine.sync([], on);
+    assert.equal(liveTimers().length, 0, 'Accepted/cancelled: repeat timer cleared');
+    assert(log.stops > stopsBefore, 'Accepted/cancelled: playing sound stopped');
+    tick();
+    assert.equal(log.plays, 4, 'Nothing plays after acceptance');
+  }
+  {
+    // App restart: ids announced before the restart are old and stay silent.
+    const { engine, log, liveTimers } = makeEngine(['7']);
+    await engine.sync(['7'], on);
+    assert.equal(log.plays, 0, 'Old (already announced) order must not sound after restart');
+    assert.equal(liveTimers().length, 0, 'Old order does not start a reminder loop');
+    await engine.sync(['7', '8'], on);
+    assert.equal(log.plays, 1, 'A genuinely new order after restart still sounds');
+    assert.deepEqual(log.stored.sort(), ['7', '8']);
+  }
+  {
+    const { engine, log, tick, liveTimers } = makeEngine();
+    await engine.sync(['3'], { enabled: true, repeatSec: 0 });
+    assert.equal(log.plays, 1);
+    assert.equal(liveTimers().length, 0, '"Once" mode never schedules a repeat');
+    tick();
+    assert.equal(log.plays, 1);
+    await engine.sync(['3'], { enabled: true, repeatSec: 0 });
+    assert.equal(log.plays, 1, '"Once" mode: same order is not replayed');
+    await engine.sync(['3', '4'], { enabled: true, repeatSec: 0 });
+    assert.equal(log.plays, 2, '"Once" mode: each new order sounds once');
+  }
+  {
+    const { engine, log, tick, liveTimers } = makeEngine();
+    await engine.sync(['5'], { enabled: false, repeatSec: 10 });
+    assert.equal(log.plays, 0, 'Sound disabled: silent');
+    assert.equal(liveTimers().length, 0);
+    await engine.sync(['5'], { enabled: true, repeatSec: 20 });
+    assert.equal(log.plays, 0, 'Re-enabling does not blast an order that arrived while disabled');
+    assert.deepEqual(log.intervals, [20000], 'Reminders resume at the chosen interval');
+    tick();
+    assert.equal(log.plays, 1);
+    await engine.sync(['5'], { enabled: true, repeatSec: 30 });
+    assert.deepEqual(log.intervals, [20000, 30000], 'Changing the interval replaces the timer');
+    assert.equal(liveTimers().length, 1);
+    await engine.sync(['5'], { enabled: false, repeatSec: 30 });
+    assert.equal(liveTimers().length, 0, 'Disabling stops reminders');
+  }
+  {
+    const { engine, log } = makeEngine();
+    await Promise.all([engine.sync(['9'], on), engine.sync(['9'], on), engine.sync(['9'], on)]);
+    assert.equal(log.plays, 1, 'Overlapping polls cannot double-trigger');
+  }
+
+  // ---- Playback layer ----
   let plays = 0;
   let stops = 0;
-  let audioOptions;
+  let removed = 0;
   let audioMode;
-  let released = 0;
   let lockScreenActive = false;
+  let lastPlayer;
+  let lastSource;
+  let soundPlayersCreated = 0;
+  let seeks = 0;
+  let vibrations = 0;
+  const store = { alerted: [] };
+  const presets = load('lib/sound-presets.ts', {
+    '../assets/audio/alert.wav': 'strong.wav', '../assets/audio/orders/bell.wav': 'bell.wav',
+    '../assets/audio/orders/short.wav': 'short.wav', '../assets/audio/orders/long.wav': 'long.wav',
+  });
+  assert.equal(presets.resolveSoundSource({ orderSoundId: 'bell', orderSoundUri: null }), 'bell.wav');
+  assert.equal(presets.resolveSoundSource({ orderSoundId: 'custom', orderSoundUri: 'file:///a.mp3' }).uri, 'file:///a.mp3');
+  assert.equal(presets.resolveSoundSource({ orderSoundId: 'custom', orderSoundUri: null }), null);
+  assert.equal(presets.resolveSoundSource({ orderSoundId: 'voice', orderSoundUri: null }), null, 'Voice preset stays unavailable until a recording is bundled');
   const sound = load('lib/sound.ts', {
-    'expo-haptics': { notificationAsync: async () => {}, NotificationFeedbackType: { Warning: 1 } },
-    'react-native': { Vibration: { vibrate() {}, cancel() {} } },
-    './storage': { getSettings: async () => ({ soundEnabled: false }) },
-    '../assets/audio/alert.wav': 1,
+    'react-native': { Vibration: { vibrate() { vibrations++; }, cancel() {} } },
+    './storage': {
+      getAlertedOrderIds: async () => store.alerted,
+      saveAlertedOrderIds: async ids => { store.alerted = ids; },
+    },
+    './order-alerts': engineModule,
+    './sound-presets': presets,
     'expo-audio': {
       setAudioModeAsync: async options => { audioMode = options; },
-      createAudioPlayer: () => {
-        audioOptions = {
-          play: () => { plays++; },
-          pause: () => { stops++; },
-          remove: () => { released++; },
+      createAudioPlayer: source => {
+        soundPlayersCreated++; lastSource = source;
+        lastPlayer = {
+          play: () => { plays++; }, pause: () => { stops++; }, remove: () => { removed++; },
+          seekTo: async () => { seeks++; },
           setActiveForLockScreen: active => { lockScreenActive = active; },
         };
-        return audioOptions;
+        return lastPlayer;
       },
     },
   }, { setInterval: () => 1, clearInterval: () => {} });
-  await sound.startAlert({ force: true });
-  await sound.startAlert({ force: true });
-  assert.equal(plays, 1, 'One repeating alarm, no overlapping sound objects');
-  assert.equal(audioOptions.volume, 1);
-  assert.equal(audioOptions.loop, true);
-  assert.equal(audioOptions.muted, false);
+  const flush = () => new Promise(resolve => setTimeout(resolve, 5));
+  const cfg = { soundEnabled: true, orderSoundId: 'bell', orderSoundUri: null, alertRepeatSec: 10, orderSoundVolume: 0.5 };
+  await sound.syncOrderAlerts(['100'], cfg);
+  await flush();
+  assert.equal(plays, 1);
+  assert.equal(lastSource, 'bell.wav', 'The selected sound is the one played');
+  assert.equal(lastPlayer.volume, 0.5);
+  assert.equal(lastPlayer.loop, false, 'Timed modes: replays are scheduled by the engine, not looped');
+  assert.equal(lastPlayer.muted, false);
   assert.equal(audioMode.interruptionMode, 'doNotMix');
   assert.equal(audioMode.shouldPlayInBackground, true);
   assert.equal(audioMode.shouldRouteThroughEarpiece, false);
   assert.equal(lockScreenActive, true);
-  await sound.stopAlert();
-  assert.equal(stops, 1);
-  assert.equal(released, 1);
+  assert.equal(vibrations, 1);
+  assert.deepEqual(store.alerted, ['100'], 'Announced ids are persisted');
+  await sound.syncOrderAlerts(['100'], cfg);
+  await flush();
+  assert.equal(plays, 1, 'Polling the same order does not replay');
+  await sound.syncOrderAlerts(['100', '100b'], cfg);
+  await flush();
+  assert.equal(plays, 2, 'A reminder/new order on the same sound replays');
+  assert.equal(soundPlayersCreated, 1, 'Same sound reuses one player (no churn)');
+  assert.equal(seeks, 1, 'Replay rewinds to the start first');
+  await sound.syncOrderAlerts(['100', '100b', '101'], { ...cfg, orderSoundId: 'short' });
+  await flush();
+  assert.equal(lastSource, 'short.wav', 'Choosing a new sound makes it the one used for new orders');
+  assert.equal(plays, 3);
+  assert(removed >= 1, 'Previous player is released (no overlapping sound objects)');
+  await sound.syncOrderAlerts([], cfg);
+  await flush();
   assert.equal(lockScreenActive, false);
-  await sound.startAlert();
-  assert.equal(plays, 1, 'Legacy optional alerts still respect their preference');
+  const playsBeforeFallback = plays;
+  await sound.syncOrderAlerts(['102'], { ...cfg, orderSoundId: 'custom', orderSoundUri: null });
+  await flush();
+  assert.equal(plays, playsBeforeFallback + 1);
+  assert.equal(lastSource, 'strong.wav', 'An unavailable sound falls back to the built-in alert; an order is never silent');
+  await sound.syncOrderAlerts(['103'], { ...cfg, alertRepeatSec: -1 });
+  await flush();
+  assert.equal(lastPlayer.loop, true, 'Continuous mode loops the sound until the order is handled');
+  await sound.syncOrderAlerts([], { ...cfg, alertRepeatSec: -1 });
+  await flush();
+  assert.equal(lockScreenActive, false, 'Accepting stops the continuous alert');
+  assert.match(await sound.previewOrderSound({ ...cfg, orderSoundId: 'voice' }) ?? '', /غير متوفر/);
+  assert.equal(await sound.previewOrderSound({ ...cfg, soundEnabled: false }), undefined, 'Preview works even when order sound is switched off');
+  sound.stopPreview();
+  await sound.stopAlert();
+  const old = load('lib/storage.ts', {
+    '@react-native-async-storage/async-storage': { default: {
+      getItem: async key => key === '@app_settings' ? JSON.stringify({ storeName: 'x' }) : null, setItem: async () => {},
+    } },
+  });
+  const merged = await old.getSettings();
+  assert.equal(merged.orderSoundId, 'strong', 'Existing installs get the previous alert sound by default');
+  assert.equal(merged.alertRepeatSec, -1, 'Default keeps the earlier continuous alert until accepted');
+  assert.equal(merged.soundEnabled, true);
+
+  // ---- Automatic driver assignment (after accept / after print) ----
+  const autoAssignModule = load('lib/auto-assign.ts', {});
+  function makeAssigner(over = {}) {
+    const st = {
+      cfg: { autoAssignDrivers: true, autoPrint: true }, printed: new Set(), failed: new Set(), paused: false,
+      existing: null, result: { ok: true, driverName: 'محمد' }, throwOn: false,
+      assignCalls: [], assignmentChecks: 0, notices: [], attempted: [], clock: 0, timers: [],
+      ...over,
+    };
+    const assigner = autoAssignModule.createAutoAssigner({
+      settings: () => st.cfg,
+      isPrinted: async id => st.printed.has(id),
+      printFailed: id => st.failed.has(id),
+      printPaused: () => st.paused,
+      getAssignment: async () => { st.assignmentChecks++; return st.existing; },
+      autoAssign: async id => { st.assignCalls.push(id); if (st.throwOn) throw new Error('offline'); return st.result; },
+      loadAttempted: async () => [...st.attempted],
+      saveAttempted: async ids => { st.attempted = [...ids]; },
+      notify: n => st.notices.push(n),
+      now: () => st.clock,
+      setInterval: (fn, ms) => { const t = { fn, live: true }; st.timers.push(t); return t; },
+      clearInterval: t => { if (t) t.live = false; },
+    });
+    st.tick = async () => { await assigner.check(); };
+    return { assigner, st };
+  }
+  const delivery = { id: '51', orderType: 'delivery', dailyNumber: 3 };
+  {
+    // Auto-print ON: wait for the print, then assign exactly once.
+    const { assigner, st } = makeAssigner();
+    assert.equal(await assigner.enqueue(delivery), true);
+    await st.tick(); await st.tick();
+    assert.equal(st.assignCalls.length, 0, 'Must not assign before the print succeeded');
+    st.printed.add('51');
+    await st.tick();
+    assert.deepEqual(st.assignCalls, ['51']);
+    assert.equal(st.notices[0].kind, 'assigned');
+    await st.tick(); await st.tick(); await st.tick();
+    assert.equal(st.assignCalls.length, 1, 'Polling/ticks never repeat the assignment');
+    assert.equal(await assigner.enqueue(delivery), false, 'Same order is never queued twice');
+    assert.equal(st.timers.every(t => !t.live), true, 'Timer stops when nothing is waiting');
+  }
+  {
+    // Auto-print OFF: assign right after accept.
+    const { assigner, st } = makeAssigner({ cfg: { autoAssignDrivers: true, autoPrint: false } });
+    await assigner.enqueue(delivery);
+    await st.tick();
+    assert.deepEqual(st.assignCalls, ['51']);
+  }
+  {
+    // Pickup: never. Option off: never.
+    const a = makeAssigner();
+    assert.equal(await a.assigner.enqueue({ id: '52', orderType: 'pickup' }), false);
+    assert.equal(a.st.assignCalls.length, 0);
+    const b = makeAssigner({ cfg: { autoAssignDrivers: false, autoPrint: false } });
+    assert.equal(await b.assigner.enqueue(delivery), false);
+    assert.equal(b.st.assignCalls.length, 0);
+  }
+  {
+    // Existing driver is never changed (no auto-assign call at all).
+    const { assigner, st } = makeAssigner({ cfg: { autoAssignDrivers: true, autoPrint: false }, existing: { assignment: { driverId: 4 } } });
+    await assigner.enqueue(delivery); await st.tick();
+    assert.equal(st.assignCalls.length, 0);
+    assert.equal(st.notices.length, 0);
+    // Server says already assigned: silent too.
+    const c = makeAssigner({ cfg: { autoAssignDrivers: true, autoPrint: false }, result: { ok: true, alreadyAssigned: true } });
+    await c.assigner.enqueue(delivery); await c.st.tick();
+    assert.equal(c.st.notices.length, 0);
+  }
+  {
+    // Print failed / auto-print paused: no assignment, clear notice.
+    const a = makeAssigner();
+    await a.assigner.enqueue(delivery);
+    a.st.failed.add('51');
+    await a.st.tick();
+    assert.equal(a.st.assignCalls.length, 0);
+    assert.equal(a.st.notices[0].kind, 'print_failed');
+    const b = makeAssigner({ paused: true });
+    await b.assigner.enqueue(delivery); await b.st.tick();
+    assert.equal(b.st.assignCalls.length, 0);
+    assert.equal(b.st.notices[0].kind, 'print_failed');
+    // A later successful print does not resurrect the dropped assignment.
+    b.st.printed.add('51'); await b.st.tick();
+    assert.equal(b.st.assignCalls.length, 0);
+    // Print never confirmed: times out without assigning.
+    const c = makeAssigner();
+    await c.assigner.enqueue(delivery);
+    c.st.clock = 181000; await c.st.tick();
+    assert.equal(c.st.notices[0].kind, 'print_timeout');
+    assert.equal(c.st.assignCalls.length, 0);
+  }
+  {
+    // No driver / network error: message shown, no retry loop, manual assignment stays possible.
+    const a = makeAssigner({ cfg: { autoAssignDrivers: true, autoPrint: false }, result: { ok: false, error: 'لا يوجد مندوب متاح حاليًا للتعيين التلقائي.' } });
+    await a.assigner.enqueue(delivery); await a.st.tick(); await a.st.tick(); await a.st.tick();
+    assert.equal(a.st.assignCalls.length, 1, 'No automatic retry');
+    assert.equal(a.st.notices[0].kind, 'no_driver');
+    const b = makeAssigner({ cfg: { autoAssignDrivers: true, autoPrint: false }, throwOn: true });
+    await b.assigner.enqueue(delivery); await b.st.tick();
+    assert.equal(b.st.notices[0].kind, 'error');
+    assert.equal(b.st.assignCalls.length, 1);
+  }
+  {
+    // Turning the option off while an order waits for its print cancels the assignment.
+    const { assigner, st } = makeAssigner();
+    await assigner.enqueue(delivery);
+    st.cfg = { autoAssignDrivers: false, autoPrint: true };
+    st.printed.add('51'); await st.tick();
+    assert.equal(st.assignCalls.length, 0);
+    // Attempts persist: after a restart the same order is not tried again.
+    const again = makeAssigner({ attempted: ['77'], cfg: { autoAssignDrivers: true, autoPrint: false } });
+    assert.equal(await again.assigner.enqueue({ id: '77', orderType: 'delivery' }), false);
+  }
+  const storedDefaults = await load('lib/storage.ts', {
+    '@react-native-async-storage/async-storage': { default: { getItem: async () => null, setItem: async () => {} } },
+  }).getSettings();
+  assert.equal(storedDefaults.autoAssignDrivers, false, 'Automatic assignment is off by default');
+
+  // ---- Work schedule maths (Riyadh = UTC+3, midnight-crossing shifts) ----
+  const wh = load('lib/work-hours.ts', {});
+  const riyadh = (h, m = 0) => Date.UTC(2026, 0, 4, h - 3, m);   // Sunday 04 Jan 2026, Riyadh clock
+  const day = { workHoursEnabled: true, workHoursStart: '09:00', workHoursEnd: '23:00' };
+  const night = { workHoursEnabled: true, workHoursStart: '18:00', workHoursEnd: '02:00' };
+  assert.equal(wh.isOnDuty(riyadh(3), { ...day, workHoursEnabled: false }), true, 'Disabled schedule: always on duty');
+  assert.equal(wh.isOnDuty(riyadh(8, 59), day), false);
+  assert.equal(wh.isOnDuty(riyadh(9, 0), day), true, 'Start minute is on duty');
+  assert.equal(wh.isOnDuty(riyadh(22, 59), day), true);
+  assert.equal(wh.isOnDuty(riyadh(23, 0), day), false, 'End minute is off duty');
+  assert.equal(wh.isOnDuty(Date.UTC(2026, 0, 4, 6, 0), day), true, '06:00 UTC is 09:00 Riyadh');
+  assert.equal(wh.isOnDuty(riyadh(17, 59), night), false);
+  assert.equal(wh.isOnDuty(riyadh(18, 0), night), true);
+  assert.equal(wh.isOnDuty(riyadh(23, 59), night), true);
+  assert.equal(wh.isOnDuty(riyadh(0, 0), night), true, 'Midnight inside an overnight shift');
+  assert.equal(wh.isOnDuty(riyadh(1, 59), night), true);
+  assert.equal(wh.isOnDuty(riyadh(2, 0), night), false);
+  assert.equal(wh.isOnDuty(riyadh(12, 0), night), false);
+  assert.match(wh.validateWorkHours({ ...day, workHoursEnd: '09:00' }), /متطابقين/);
+  assert.match(wh.validateWorkHours({ ...day, workHoursStart: '9:00' }), /HH:MM/);
+  assert.match(wh.validateWorkHours({ ...day, workHoursEnd: '24:30' }), /HH:MM/);
+  assert.equal(wh.validateWorkHours({ ...day, workHoursEnabled: false, workHoursEnd: 'xx' }), null);
+  assert.equal(wh.isOnDuty(riyadh(3), { ...day, workHoursEnd: '09:00' }), true, 'Invalid schedule never blocks printing');
+
+  // ---- Session restore: server is the authority, cached profile only bridges outages ----
+  const sessionLib = load('lib/session.ts', {});
+  const user = { id: 7, username: 'cashier', role: 'cashier', branchIds: [1] };
+  const sess = { cached: null, cleared: 0 };
+  const mkSession = me => ({
+    me, loadCached: async () => sess.cached,
+    saveCached: async u => { sess.cached = JSON.parse(JSON.stringify(sessionLib.toCachedProfile(u))); },
+    clearCached: async () => { sess.cached = null; sess.cleared++; },
+    isUnauthorized: e => e && e.status === 401,
+  });
+  let result = await sessionLib.restoreSession(mkSession(async () => ({ ...user, password: 'never', token: 'never' })));
+  assert.equal(result.status, 'ok');
+  assert.equal(Object.keys(sess.cached).sort().join(','), 'branchIds,id,role,username', 'Only non-secret profile fields are stored');
+  assert(!JSON.stringify(sess.cached).includes('never'), 'No password/token is ever stored');
+  // App restart with the server unreachable (device just booted): stay signed in.
+  result = await sessionLib.restoreSession(mkSession(async () => { throw new Error('تعذر الاتصال بالخادم'); }));
+  assert.equal(result.status, 'offline'); assert.equal(result.user.username, 'cashier');
+  // Server says the session is gone (401): signed out and the cache is wiped.
+  result = await sessionLib.restoreSession(mkSession(async () => { const e = new Error('x'); e.status = 401; throw e; }));
+  assert.equal(result.status, 'expired'); assert.equal(result.hadCache, true);
+  assert.equal(sess.cached, null, '401 clears the cached profile');
+  // Fresh install / no cache and offline: no fake login.
+  result = await sessionLib.restoreSession(mkSession(async () => { throw new Error('offline'); }));
+  assert.equal(result.status, 'offline'); assert.equal(result.user, null);
+  const sessionStore = load('lib/session-store.ts', {
+    './session': sessionLib,
+    'expo-secure-store': { getItemAsync: async () => JSON.stringify({ id: 1, username: 'a', role: 'r', token: 'leak' }) },
+  });
+  assert.equal((await sessionStore.loadCachedProfile()).token, undefined, 'Unknown stored fields are dropped on load');
+  const broken = load('lib/session-store.ts', { './session': sessionLib, 'expo-secure-store': { getItemAsync: async () => '{bad' } });
+  assert.equal(await broken.loadCachedProfile(), null, 'Corrupt cache is ignored');
+
+  // ---- Print timing instrumentation (measurement only) ----
+  let tick = 1000;
+  const metrics = load('lib/print-metrics.ts', {}).createPrintMetrics(() => tick);
+  metrics.markAccepted('9');
+  tick += 400; const timing = metrics.begin('9');
+  timing.lookupStarted(); tick += 120; timing.lookupDone();
+  timing.sendStarted(); tick += 2500; timing.finish(true);
+  const row = metrics.recent()[0];
+  assert.equal([row.waitedForPrintMs, row.lookupMs, row.sendMs, row.totalMs, row.ok].join(','), '400,120,2500,3020,true');
+
+  // ---- Orders list: carry-over only when asked (work schedule on) ----
+  {
+    const hoursAgo = h => new Date(Date.now() - h * 3600 * 1000).toISOString();
+    const rows = [
+      { ...order, id: 1, status: 'pending', createdAt: hoursAgo(0) },
+      { ...order, id: 2, status: 'pending', createdAt: hoursAgo(30) },
+      { ...order, id: 3, status: 'preparing', createdAt: hoursAgo(30) },
+      { ...order, id: 4, status: 'done', createdAt: hoursAgo(30) },
+      { ...order, id: 5, status: 'pending', createdAt: hoursAgo(50) },
+    ];
+    const listApi = load('lib/api.ts', { 'expo-constants': { default: { expoConfig: { extra: {} } } } }, {
+      __DEV__: false, process: { env: { EXPO_PUBLIC_API_BASE_URL: 'https://terminal.invalid' } },
+      fetch: async () => ({ ok: true, text: async () => JSON.stringify(rows) }),
+    });
+    assert.equal((await listApi.api.getOrders()).map(o => o.id).join(','), '1', 'Default: today only (unchanged)');
+    assert.equal((await listApi.api.getOrders({ signal: 1 })).map(o => o.id).join(','), '1', 'react-query context object is ignored');
+    const keep = o => o.status === 'pending' || (o.status === 'preparing' && o.id !== '99');
+    assert.equal((await listApi.api.getOrders(keep)).map(o => o.id).sort().join(','), '1,2,3',
+      'Carry-over keeps unfinished older orders within 36h; finished or too-old ones stay hidden');
+  }
   const missingNativePrinter = load('lib/printer.ts', {
     'react-native': { Platform: { OS: 'android' } },
     './storage': { getSettings: async () => settings },
@@ -281,7 +635,7 @@ async function run() {
   assert.equal(registeredFallback().component, 'safe-native-error-screen');
   assert.match(registeredFallback().props.error.message, /Simulated startup import failure/);
   await require('./test-print-recovery.cjs')();
-  console.log('PASS: terminal contracts, receipts, mandatory alarm, lazy missing-printer recovery, and startup-import error screen.');
+  console.log('PASS: terminal contracts, receipts, order-sound alerts, auto-assign rules, work schedule, session restore, lazy missing-printer recovery, and startup-import error screen.');
 }
 const watchdog = setTimeout(() => {
   console.error('FAIL: terminal tests did not finish');

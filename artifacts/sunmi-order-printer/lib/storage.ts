@@ -4,6 +4,9 @@ import { Settings, TerminalEvent, OrderAction } from './types';
 const PRINTED_ORDERS_KEY = '@printed_orders';
 const SETTINGS_KEY = '@app_settings';
 const DEVICE_ID_KEY = '@device_id';
+const ALERTED_ORDERS_KEY = '@alerted_orders';
+const AUTO_ASSIGNED_KEY = '@auto_assign_attempted';
+const AUTO_DEFERRED_KEY = '@auto_assign_deferred';
 
 export const getDeviceId = async (): Promise<string> => {
   let id = await AsyncStorage.getItem(DEVICE_ID_KEY);
@@ -33,6 +36,52 @@ export const addPrintedOrderId = async (id: string) => {
   }
 };
 
+// Orders this device has already sounded an alert for. Persisted so that
+// reopening the app never replays the sound for orders it already announced.
+export const getAlertedOrderIds = async (): Promise<string[]> => {
+  try {
+    const data = await AsyncStorage.getItem(ALERTED_ORDERS_KEY);
+    const ids: unknown = data ? JSON.parse(data) : [];
+    return Array.isArray(ids) ? ids.map(String) : [];
+  } catch {
+    return [];
+  }
+};
+
+export const saveAlertedOrderIds = async (ids: string[]) => {
+  await AsyncStorage.setItem(ALERTED_ORDERS_KEY, JSON.stringify(ids.slice(-500)));
+};
+
+// Orders for which an automatic driver assignment was already attempted (one try per order).
+export const getAutoAssignAttempts = async (): Promise<string[]> => {
+  try {
+    const data = await AsyncStorage.getItem(AUTO_ASSIGNED_KEY);
+    const ids: unknown = data ? JSON.parse(data) : [];
+    return Array.isArray(ids) ? ids.map(String) : [];
+  } catch {
+    return [];
+  }
+};
+
+export const saveAutoAssignAttempts = async (ids: string[]) => {
+  await AsyncStorage.setItem(AUTO_ASSIGNED_KEY, JSON.stringify(ids.slice(-500)));
+};
+
+// Delivery orders accepted outside work hours: auto-assign waits for the shift.
+export const getDeferredAssignIds = async (): Promise<string[]> => {
+  try {
+    const data = await AsyncStorage.getItem(AUTO_DEFERRED_KEY);
+    const ids: unknown = data ? JSON.parse(data) : [];
+    return Array.isArray(ids) ? ids.map(String) : [];
+  } catch {
+    return [];
+  }
+};
+
+export const saveDeferredAssignIds = async (ids: string[]) => {
+  await AsyncStorage.setItem(AUTO_DEFERRED_KEY, JSON.stringify(ids.slice(-200)));
+};
+
 const defaultSettings: Settings = {
   soundEnabled: true,
   autoAssignDrivers: false,
@@ -45,6 +94,15 @@ const defaultSettings: Settings = {
   language: 'ar',
   storeName: 'روابي المندي',
   supportPhone: '',
+  // Defaults reproduce the previous behaviour: alert.wav, full volume, continuous until accepted.
+  orderSoundId: 'strong',
+  orderSoundUri: null,
+  orderSoundName: null,
+  alertRepeatSec: -1,
+  orderSoundVolume: 1,
+  workHoursEnabled: false,
+  workHoursStart: '09:00',
+  workHoursEnd: '23:00',
 };
 
 export const getSettings = async (): Promise<Settings> => {

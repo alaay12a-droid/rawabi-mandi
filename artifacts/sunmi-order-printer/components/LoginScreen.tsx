@@ -38,7 +38,7 @@ export function LoginScreen() {
         <Field label="كلمة المرور" value={password} onChangeText={setPassword} secureTextEntry textContentType="password" testID="login-password" onSubmitEditing={submit} />
         {error ? <Notice tone="warn" text={error} /> : null}
         <Btn label="تسجيل الدخول" icon="login" onPress={submit} loading={busy} testID="login-submit" />
-        <Txt muted style={{ textAlign: 'center', fontSize: 13 }}>تبقى الجلسة محفوظة على هذا الجهاز عبر ملف تعريف الخادم. لا يتم حفظ كلمة المرور.</Txt>
+        <Txt muted style={{ textAlign: 'center', fontSize: 13 }}>تبقى الجلسة محفوظة على هذا الجهاز حتى تسجّل الخروج أو تنتهي صلاحيتها في الخادم (7 أيام). لا يتم حفظ كلمة المرور.</Txt>
       </ScrollView>
     </KeyboardAvoidingView>
   );

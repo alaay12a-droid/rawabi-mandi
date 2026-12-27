@@ -119,9 +119,17 @@ export const api = {
     const row = await fetchApi<Order>(`/api/orders/${encodeURIComponent(id)}`);
     return { ...row, id: String(row.id) };
   },
-  getOrders: async () => {
+  // `carryOver` (optional, only passed when a work schedule is on) keeps an earlier
+  // order visible when it still needs this terminal (e.g. accepted but not yet
+  // printed because it arrived outside work hours). Without it: today's orders only.
+  // react-query passes a context object as first argument, hence the typeof check.
+  getOrders: async (carryOver?: unknown) => {
     const today = riyadhDateKey(new Date());
-    return (await getAllVisibleOrders()).filter((order) => riyadhDateKey(new Date(order.createdAt)) === today);
+    const keep = typeof carryOver === 'function' ? carryOver as (order: Order) => boolean : null;
+    const horizon = Date.now() - 36 * 3600 * 1000;
+    return (await getAllVisibleOrders()).filter((order) =>
+      riyadhDateKey(new Date(order.createdAt)) === today
+      || (keep !== null && Date.parse(order.createdAt) >= horizon && keep(order)));
   },
   updateOrderStatus: (id: string, status: string) => fetchApi<Order>(`/api/orders/${encodeURIComponent(id)}/status`, {
     method: 'PATCH',
@@ -173,6 +181,10 @@ export const api = {
     }
     return fetchApi<unknown>(`/api/orders/${encodeURIComponent(orderId)}/assign-driver`, jsonBody({ driverId: numericDriverId }));
   },
+  // Existing server endpoint (same algorithm the dashboard uses); returns { ok:false, error } when no driver is free.
+  autoAssignDriver: (orderId: string) =>
+    fetchApi<{ ok: boolean; driverId?: number; driverName?: string; error?: string; alreadyAssigned?: boolean }>(
+      `/api/orders/${encodeURIComponent(orderId)}/auto-assign-driver`, jsonBody({})),
   getAssignment: (orderId: string) =>
     fetchApi<Assignment | null>(`/api/orders/${encodeURIComponent(orderId)}/assignment`),
   getConversations: async (): Promise<Conversation[]> => {

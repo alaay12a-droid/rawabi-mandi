@@ -75,6 +75,19 @@ export interface Settings {
   language: 'ar' | 'en';
   storeName: string;
   supportPhone: string;
+  /** Order-alert sound (local to this device). soundEnabled above is the on/off switch. */
+  orderSoundId: 'bell' | 'strong' | 'short' | 'long' | 'voice' | 'custom';
+  /** Persisted copy of a user-picked MP3/WAV (only when orderSoundId === 'custom'). */
+  orderSoundUri: string | null;
+  orderSoundName: string | null;
+  /** -1 = continuous loop until accepted/rejected (previous behaviour, default); 0 = once per new order; otherwise repeat every N seconds. */
+  alertRepeatSec: -1 | 0 | 10 | 20 | 30;
+  /** App-level volume 0.25..1, applied within the device media volume. */
+  orderSoundVolume: number;
+  /** Local work schedule (Riyadh time). Off = app behaves as before. */
+  workHoursEnabled: boolean;
+  workHoursStart: string; // HH:MM
+  workHoursEnd: string;   // HH:MM; earlier than start means the shift crosses midnight
 }
 
 export interface Driver {

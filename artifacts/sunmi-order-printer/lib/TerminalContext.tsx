@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { AppState } from 'react-native';
+import { Alert, AppState } from 'react-native';
 import { requireOptionalNativeModule } from 'expo';
 import { focusManager, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from './api';
@@ -8,9 +8,12 @@ import { getActivePrintStage, getLastPrinterError, printOrder } from './printer'
 import { waitForPrintStep } from './print-timeout';
 import {
   addPrintedOrderId, getPrintedOrderIds, getSettings, saveSettings,
-  getTerminalHistory, saveTerminalHistory, type TerminalHistory,
+  getTerminalHistory, saveTerminalHistory, getAutoAssignAttempts, saveAutoAssignAttempts, getDeferredAssignIds, saveDeferredAssignIds, type TerminalHistory,
 } from './storage';
-import { startAlert, stopAlert } from './sound';
+import { createAutoAssigner, type AutoAssignNotice } from './auto-assign';
+import { isOnDuty, validateWorkHours } from './work-hours';
+import { printMetrics } from './print-metrics';
+import { syncOrderAlerts, stopAlert } from './sound';
 import { needsAcceptance as orderNeedsAcceptance } from './order-actions';
 import type { Order, OrderAction, Settings, TerminalEvent } from './types';
 
@@ -37,6 +40,9 @@ interface TerminalValue {
 }
 
 const TerminalContext = createContext<TerminalValue | null>(null);
+// Driver-name lookups started at accept time, in parallel with the status update,
+// so the print does not wait a full network round trip for them (delivery only).
+const prefetchedAssignments = new Map<string, { at: number; promise: Promise<Awaited<ReturnType<typeof api.getAssignment>> | null> }>();
 const emptyHistory: TerminalHistory = { events: [], actions: [] };
 type AwakeModule = { activate: (tag: string) => Promise<void>; deactivate: (tag: string) => Promise<void> };
 function awakeModule() {
@@ -58,12 +64,23 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
   const printedLock = useRef(false);
   const printStage = useRef('');
   const [autoPrintPaused, setAutoPrintPaused] = useState(false);
+  // Bumped when the work schedule flips between on/off duty so dependent effects re-run.
+  const [dutyTick, setDutyTick] = useState(0);
   const autoPrintPausedRef = useRef(false);
   const failedPrints = useRef(new Set<string>());
   const alive = useRef(true);
+  const assignerRef = useRef<ReturnType<typeof createAutoAssigner> | null>(null);
 
   const ordersQuery = useQuery({
-    queryKey: ['orders', user?.id], queryFn: api.getOrders, enabled: !!user,
+    queryKey: ['orders', user?.id], enabled: !!user,
+    queryFn: async () => {
+      const current = settingsRef.current;
+      if (!current?.workHoursEnabled) return api.getOrders();
+      // Work schedule on: orders that still need this terminal must not vanish at midnight.
+      const printed = new Set(await getPrintedOrderIds().catch(() => [] as string[]));
+      return api.getOrders((order: Order) =>
+        order.status === 'pending' || (order.status === 'preparing' && !printed.has(String(order.id))));
+    },
     refetchInterval: 5000, refetchIntervalInBackground: true, retry: 1,
   });
   const conversationsQuery = useQuery({
@@ -89,6 +106,7 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
       alive.current = false;
+      assignerRef.current?.halt();
       void stopAlert();
     };
   }, [user?.id, loadAttempt]);
@@ -160,14 +178,17 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
   }, [conversationsQuery.data, historyReady, settings?.soundEnabled, addEvents]);
 
   const needsAcceptance = (order: Order) => orderNeedsAcceptance(order, history.actions, history.events);
-  const hasPending = ordersQuery.data?.some(needsAcceptance) ?? false;
+  // New-order sound: the alert engine decides what is new (never announced on
+  // this device) and when to repeat; accepting/rejecting/cancelling stops it.
   useEffect(() => {
-    if (hasPending && historyReady) void startAlert({ force: true }).then(error => {
-      if (error) setLocalError(error);
+    if (!historyReady || !ordersQuery.data || !settings) return;
+    const pendingIds = ordersQuery.data.filter(needsAcceptance).map(order => String(order.id));
+    void syncOrderAlerts(pendingIds, settings).catch(error => {
+      console.warn('Order alert sync failed:', error);
     });
-    else void stopAlert();
-    return () => { void stopAlert(); };
-  }, [hasPending, historyReady]);
+  }, [ordersQuery.data, history.actions, history.events, historyReady,
+    settings?.soundEnabled, settings?.orderSoundId, settings?.orderSoundUri,
+    settings?.alertRepeatSec, settings?.orderSoundVolume]);
 
   useEffect(() => {
     if (!settings?.keepAwake) return;
@@ -197,13 +218,19 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
     }
     printedLock.current = true;
     printStage.current = 'جلب اسم المندوب';
+    const timing = printMetrics.begin(String(order.id));
     try {
       let enriched = order;
       if (order.orderType === 'delivery') {
         try {
+          timing.lookupStarted();
+          const early = prefetchedAssignments.get(String(order.id));
+          prefetchedAssignments.delete(String(order.id));
           const assignment = await waitForPrintStep(
-            () => api.getAssignment(order.id), 3000, 'تعذر جلب اسم المندوب في الوقت المحدد',
+            () => (early && Date.now() - early.at < 60000 ? early.promise : api.getAssignment(order.id)),
+            3000, 'تعذر جلب اسم المندوب في الوقت المحدد',
           );
+          timing.lookupDone();
           enriched = { ...order, driverName: assignment?.driver?.name ?? undefined };
         } catch {
           // Printing must still be possible offline using the order already loaded.
@@ -212,16 +239,19 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
       }
       if (!alive.current) return;
       printStage.current = 'إرسال الفاتورة إلى Sunmi';
+      timing.sendStarted();
       if (!await printOrder(enriched, reason)) throw new Error(getLastPrinterError() ?? 'تعذرت الطباعة. تحقق من الورق والطابعة');
       printStage.current = 'حفظ سجل الطباعة';
       await waitForPrintStep(
         () => addPrintedOrderId(String(order.id)), 5000,
         'أُرسلت الفاتورة للطابعة لكن تعذر حفظ سجلها في الوقت المحدد. تحقق من الورق ولا تكرر الطباعة تلقائيًا.',
       );
+      timing.finish(true);
       failedPrints.current.delete(order.id);
       autoPrintPausedRef.current = false;
       if (alive.current) setAutoPrintPaused(false);
     } catch (error) {
+      timing.finish(false);
       failedPrints.current.add(order.id);
       autoPrintPausedRef.current = true;
       if (alive.current) setAutoPrintPaused(true);
@@ -234,6 +264,9 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!settings?.autoPrint || !historyReady || !ordersQuery.data || autoPrintPausedRef.current) return;
+    // Outside work hours nothing is printed automatically; orders stay unprinted and
+    // are handled (once, oldest first) when duty resumes.
+    if (!isOnDuty(Date.now(), settings)) return;
     let cancelled = false;
     async function drain() {
       const printed = new Set(await getPrintedOrderIds());
@@ -242,6 +275,7 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
         .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
       for (const order of pending) {
         if (cancelled || !alive.current || printedLock.current || autoPrintPausedRef.current) return;
+        if (!isOnDuty(Date.now(), settingsRef.current ?? settings)) return;
         try {
           await print(order);
         } catch (error) {
@@ -260,7 +294,39 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
     }
     void drain().catch(error => setLocalError(error.message));
     return () => { cancelled = true; };
-  }, [ordersQuery.data, settings?.autoPrint, historyReady, print, addEvents, autoPrintPaused]);
+  }, [ordersQuery.data, settings?.autoPrint, settings?.workHoursEnabled, settings?.workHoursStart, settings?.workHoursEnd,
+    dutyTick, historyReady, print, addEvents, autoPrintPaused]);
+
+  // Re-evaluate the schedule while the app runs (flip on/off duty).
+  useEffect(() => {
+    if (!settings?.workHoursEnabled) return;
+    let last = isOnDuty(Date.now(), settings);
+    const timer = setInterval(() => {
+      const now = isOnDuty(Date.now(), settings);
+      if (now !== last) { last = now; setDutyTick(n => n + 1); }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [settings?.workHoursEnabled, settings?.workHoursStart, settings?.workHoursEnd]);
+
+  // Duty resumed: hand orders deferred by the schedule to the (once-per-order) assigner.
+  useEffect(() => {
+    if (!settings?.autoAssignDrivers || !historyReady || !ordersQuery.data || !isOnDuty(Date.now(), settings)) return;
+    let cancelled = false;
+    void (async () => {
+      const ids = await getDeferredAssignIds();
+      if (!ids.length || cancelled) return;
+      for (const id of ids) {
+        const order = ordersQuery.data?.find(item => String(item.id) === id);
+        // Gone from the list or no longer being prepared: nothing to assign.
+        if (order && order.orderType === 'delivery' && order.status === 'preparing') {
+          await autoAssigner().enqueue({ id, orderType: order.orderType, dailyNumber: order.dailyNumber });
+        }
+      }
+      if (!cancelled) await saveDeferredAssignIds([]);
+    })().catch(() => {});
+    return () => { cancelled = true; };
+  }, [ordersQuery.data, settings?.autoAssignDrivers, settings?.workHoursEnabled, settings?.workHoursStart,
+    settings?.workHoursEnd, dutyTick, historyReady]);
 
   const updateSettings = (changes: Partial<Settings>): Promise<void> => {
     const task = settingsSaveTail.current.catch(() => {}).then(async () => {
@@ -268,6 +334,11 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
       const next = { ...settingsRef.current, ...changes };
       if (!Number.isInteger(next.copies) || next.copies < 1 || next.copies > 5) throw new Error('عدد النسخ من 1 إلى 5');
       if (!next.customerCopy && !next.kitchenCopy) throw new Error('يجب تفعيل نسخة العميل أو المطبخ');
+      if (![-1, 0, 10, 20, 30].includes(next.alertRepeatSec)) throw new Error('مدة التكرار غير صالحة');
+      if (!(next.orderSoundVolume >= 0.1 && next.orderSoundVolume <= 1)) throw new Error('مستوى الصوت غير صالح');
+      if (next.orderSoundId === 'custom' && !next.orderSoundUri) throw new Error('اختر ملفًا صوتيًا أولًا');
+      const hoursError = validateWorkHours(next);
+      if (hoursError) throw new Error(hoursError);
       if (changes.keepAwake === true && !awakeModule()) throw new Error('ميزة إبقاء الشاشة نشطة غير متوفرة في هذا البناء');
       await saveSettings(next);
       settingsRef.current = next;
@@ -291,10 +362,72 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
       client.invalidateQueries({ queryKey: ['previous-orders'] }),
     ]);
   };
+  // Automatic driver assignment: runs once, after accept (and after a successful
+  // auto-print when that is on). It never runs from the 5-second poll.
+  const reportAutoAssign = (notice: AutoAssignNotice) => {
+    const num = notice.order.dailyNumber ?? notice.order.id;
+    const texts: Record<AutoAssignNotice['kind'], { title: string; body: string }> = {
+      assigned: { title: `تم تعيين المندوب تلقائياً للطلب #${num}`, body: ('driverName' in notice && notice.driverName) ? `المندوب: ${notice.driverName}` : 'تم التعيين.' },
+      no_driver: { title: `لا يوجد مندوب متاح للطلب #${num}`, body: 'لم يُعيَّن أي مندوب. عيّن المندوب يدوياً من تفاصيل الطلب.' },
+      print_failed: { title: `لم يُعيَّن مندوب للطلب #${num}`, body: 'فشلت الطباعة أو الطباعة التلقائية متوقفة، لذلك لم يُعيَّن مندوب. اطبع الطلب أولاً ثم عيّن المندوب يدوياً.' },
+      print_timeout: { title: `لم يُعيَّن مندوب للطلب #${num}`, body: 'لم تُؤكَّد الطباعة خلال المهلة، فلم يُعيَّن مندوب. تحقق من الطابعة ثم عيّن المندوب يدوياً.' },
+      error: { title: `تعذر التعيين التلقائي للطلب #${num}`, body: 'تعذر الاتصال بالخادم. عيّن المندوب يدوياً من تفاصيل الطلب.' },
+    };
+    const text = texts[notice.kind];
+    void addEvents([{
+      id: `auto-assign-${notice.order.id}-${notice.kind}`, type: 'system', title: text.title, body: text.body,
+      orderId: notice.order.id, createdAt: new Date().toISOString(), read: false,
+    }]).catch(() => {});
+    if (notice.kind === 'assigned') {
+      void client.invalidateQueries({ queryKey: ['orders'] });
+      void client.invalidateQueries({ queryKey: ['assignment', notice.order.id] });
+      void logAction({
+        orderId: notice.order.id, kind: 'driver',
+        detail: `تعيين تلقائي${notice.driverName ? `: ${notice.driverName}` : ''}`, createdAt: new Date().toISOString(),
+      }).catch(() => {});
+    } else if (alive.current) {
+      Alert.alert(text.title, text.body);
+    }
+  };
+  const autoAssigner = () => {
+    assignerRef.current ??= createAutoAssigner({
+      settings: () => ({
+        autoAssignDrivers: !!settingsRef.current?.autoAssignDrivers,
+        autoPrint: !!settingsRef.current?.autoPrint,
+      }),
+      isPrinted: async id => (await getPrintedOrderIds()).includes(id),
+      printFailed: id => failedPrints.current.has(id),
+      printPaused: () => autoPrintPausedRef.current,
+      getAssignment: id => api.getAssignment(id),
+      autoAssign: id => api.autoAssignDriver(id),
+      loadAttempted: getAutoAssignAttempts,
+      saveAttempted: saveAutoAssignAttempts,
+      notify: reportAutoAssign,
+      now: () => Date.now(),
+      setInterval: (fn, ms) => setInterval(fn, ms),
+      clearInterval: handle => clearInterval(handle as ReturnType<typeof setInterval>),
+    });
+    return assignerRef.current;
+  };
   const accept = async (order: Order, minutes: number) => {
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 180) throw new Error('مدة التحضير من 1 إلى 180 دقيقة');
+    printMetrics.markAccepted(String(order.id));
+    if (order.orderType === 'delivery') {
+      prefetchedAssignments.set(String(order.id), { at: Date.now(), promise: api.getAssignment(order.id).catch(() => null) });
+    }
     await setStatus(order, 'preparing');
     await logAction({ orderId: order.id, kind: 'accepted', detail: `مدة التحضير ${minutes} دقيقة (سجل الجهاز فقط)`, createdAt: new Date().toISOString() });
+    // Only delivery orders accepted here; pickup is ignored inside the assigner.
+    const cfg = settingsRef.current;
+    if (cfg && !isOnDuty(Date.now(), cfg)) {
+      // Outside work hours: no automatic assignment now; remembered and handled when duty resumes.
+      if (cfg.autoAssignDrivers && order.orderType === 'delivery') {
+        void getDeferredAssignIds().then(ids => ids.includes(String(order.id)) ? undefined : saveDeferredAssignIds([...ids, String(order.id)])).catch(() => {});
+      }
+      return;
+    }
+    void autoAssigner().enqueue({ id: String(order.id), orderType: order.orderType, dailyNumber: order.dailyNumber })
+      .catch(() => {});
   };
   const reject = async (order: Order, reason: string) => {
     if (!reason.trim()) throw new Error('أدخل سبب الرفض');

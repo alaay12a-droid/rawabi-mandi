@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { getLastPrinterError, printTest } from '../../lib/printer';
 import { useTerminal } from '../../lib/TerminalContext';
+import { printMetrics } from '../../lib/print-metrics';
 import { Btn, Card, errMsg, Notice, Screen, timeOf, Txt } from '../../components/ui';
 import { useColors } from '../../hooks/useColors';
 
@@ -21,6 +22,9 @@ export default function DiagnosticsScreen() {
     } catch (e) { setResult({ ok: false, msg: errMsg(e), at: new Date().toISOString() }); }
     finally { setPrinting(false); }
   };
+  const [, refreshTimings] = useState(0);
+  const timings = printMetrics.recent().slice(0, 5);
+  const sec = (ms: number | null) => (ms === null ? '—' : `${(ms / 1000).toFixed(1)} ث`);
   const apiOk = api_.isSuccess;
   return (
     <Screen>
@@ -41,6 +45,14 @@ export default function DiagnosticsScreen() {
           <Txt>{result ? result.msg : 'لم يتم إجراء اختبار في هذه الجلسة. حالة الطابعة منفصلة عن الخادم.'}</Txt>
           {result ? <Txt muted style={{ fontSize: 13 }}>آخر اختبار: {timeOf(result.at)}</Txt> : null}
           <Btn icon="print" label="طباعة تجريبية" loading={printing} onPress={() => void test()} />
+        </Card>
+        <Card>
+          <Txt style={{ fontFamily: 'Inter_700Bold', fontSize: 18 }}>أزمنة الطباعة (هذه الجلسة)</Txt>
+          {timings.length === 0 ? <Txt muted>لا توجد عمليات طباعة بعد. اقبل طلباً ثم افتح هذه الشاشة.</Txt> : timings.map((row) => (
+            <Txt key={`${row.orderId}-${row.at}`} style={{ fontSize: 14, color: row.ok ? c.foreground : c.destructive }}>
+              {`طلب ${row.orderId}: ${row.ok ? 'نجحت' : 'فشلت'} — من القبول حتى الإنهاء ${sec(row.totalMs)} | انتظار قبل الطباعة ${sec(row.waitedForPrintMs)} | جلب المندوب ${sec(row.lookupMs)} | الإرسال للطابعة ${sec(row.sendMs)}`}
+            </Txt>))}
+          <Btn tone="ghost" icon="refresh" label="تحديث الأزمنة" onPress={() => refreshTimings(n => n + 1)} />
         </Card>
         <Notice text="التطبيق يحدّث الطلبات دوريا أثناء فتحه فقط. لا يوجد WebSocket ولا ضمان للعمل في الخلفية." />
       </ScrollView>

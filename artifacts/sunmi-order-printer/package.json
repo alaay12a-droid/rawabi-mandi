@@ -61,6 +61,9 @@
   },
   "dependencies": {
     "@mitsuharu/react-native-sunmi-printer-library": "^3.0.0",
-    "expo-audio": "57.0.5"
+    "expo-audio": "57.0.5",
+    "expo-document-picker": "~57.0.3",
+    "expo-file-system": "~57.0.7",
+    "expo-secure-store": "~57.0.4"
   }
 }
