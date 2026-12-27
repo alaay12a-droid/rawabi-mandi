@@ -267,6 +267,7 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
     // Outside work hours nothing is printed automatically; orders stay unprinted and
     // are handled (once, oldest first) when duty resumes.
     if (!isOnDuty(Date.now(), settings)) return;
+    const effectSettings = settings;
     let cancelled = false;
     async function drain() {
       const printed = new Set(await getPrintedOrderIds());
@@ -275,7 +276,7 @@ export function TerminalProvider({ children }: { children: React.ReactNode }) {
         .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
       for (const order of pending) {
         if (cancelled || !alive.current || printedLock.current || autoPrintPausedRef.current) return;
-        if (!isOnDuty(Date.now(), settingsRef.current ?? settings)) return;
+        if (!isOnDuty(Date.now(), settingsRef.current ?? effectSettings)) return;
         try {
           await print(order);
         } catch (error) {
