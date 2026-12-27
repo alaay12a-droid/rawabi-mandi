@@ -5,6 +5,7 @@ import {
   TouchableOpacity,
   StyleSheet,
   Linking,
+  Platform,
 } from "react-native";
 import { Image } from "expo-image";
 import { Feather } from "@expo/vector-icons";
@@ -14,6 +15,11 @@ import { useCartActions } from "@/context/CartContext";
 import { MenuItem, FOOD_IMAGES } from "@/constants/menu";
 import { itemNeedsCustomization } from "@/components/ProductDetailSheet";
 import { isExplicitChickenSizeProduct } from "@/utils/chickenSizeVariants";
+
+// Android: every item shows (−) quantity (+). Items that have sizes/options used to show
+// only (+) and a count, so they could not be reduced or removed from the menu list.
+// iOS keeps its previous controls untouched.
+const ANDROID_QTY_CONTROLS = Platform.OS === "android";
 
 const F = {
   regular: "Cairo_400Regular",
@@ -35,7 +41,7 @@ interface Props {
 
 function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, onToggleFavorite, whatsapp }: Props) {
   const colors = useColors();
-  const { addItem, updateQuantity } = useCartActions();
+  const { addItem, updateQuantity, decrementItem, incrementSingleLine } = useCartActions();
 
   const inCart = quantity > 0;
   const isDhabiha = item.price === 0;
@@ -68,17 +74,28 @@ function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, o
     }
     // If item has sizes/options, open detail sheet instead of adding directly
     if (hasOptions) {
+      // Android: an item already in the cart on a single line is raised in place;
+      // with no line yet, or several (different options), the options sheet opens.
+      if (ANDROID_QTY_CONTROLS && quantity > 0 && incrementSingleLine(item.id)) {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        return;
+      }
       onPress?.();
       return;
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     addItem(item);
-  }, [isUnavailable, atStockLimit, isDhabiha, isEn, displayName, item, whatsapp, addItem, hasOptions, onPress]);
+  }, [isUnavailable, atStockLimit, isDhabiha, isEn, displayName, item, whatsapp, addItem, hasOptions, onPress, quantity, incrementSingleLine]);
 
   const handleDecrease = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    if (ANDROID_QTY_CONTROLS) {
+      // Works for every item, including ones on several cart lines; reaching zero removes it.
+      decrementItem(item.id);
+      return;
+    }
     updateQuantity(item.id, quantity - 1);
-  }, [updateQuantity, item.id, quantity]);
+  }, [updateQuantity, decrementItem, item.id, quantity]);
 
   const handleToggleFav = useCallback(() => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -153,7 +170,7 @@ function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, o
             </Text>
           ) : null}
 
-          <View style={styles.bottomRow}>
+          <View style={[styles.bottomRow, ANDROID_QTY_CONTROLS && styles.bottomRowAndroid]}>
             {isUnavailable ? (
               <View style={[styles.addBtn, { backgroundColor: colors.isLight ? "#E0D0C0" : "#3A2A1A" }]}>
                 <Feather name="x" size={16} color={colors.mutedForeground} />
@@ -175,7 +192,7 @@ function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, o
               >
                 <Feather name="plus" size={18} color={atStockLimit ? colors.mutedForeground : "#fff"} />
               </TouchableOpacity>
-            ) : hasOptions ? (
+            ) : hasOptions && !ANDROID_QTY_CONTROLS ? (
               <View style={styles.qtyGroup}>
                 <TouchableOpacity
                   onPress={handleAdd}
@@ -279,6 +296,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     marginTop: 8,
+  },
+  bottomRowAndroid: {
+    // The row hugs its content (infoBlock is flex-end), so long prices like 1500
+    // used to touch the quantity bubble.
+    gap: 12,
   },
   addBtn: {
     width: 40,

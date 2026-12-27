@@ -1,6 +1,14 @@
 import { Tabs } from "expo-router";
-import React from "react";
+import React, { useEffect } from "react";
 import { Platform } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { API_BASE } from "@/constants/api";
+import {
+  PENDING_REFERRAL_RETRY_KEY,
+  registerReferral,
+  retryPendingReferral,
+  type PendingReferral,
+} from "@/utils/referralRegistration";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Feather } from "@expo/vector-icons";
 import { useOrderBadge } from "@/context/OrderBadgeContext";
@@ -12,6 +20,23 @@ export default function TabLayout() {
   const { activeCount } = useOrderBadge();
   const colors = useColors();
   const insets = useSafeAreaInsets();
+
+  // Android: send a referral code that could not be registered earlier (offline / server asleep).
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    void retryPendingReferral({
+      store: {
+        read: async () => {
+          const raw = await AsyncStorage.getItem(PENDING_REFERRAL_RETRY_KEY);
+          return raw ? (JSON.parse(raw) as PendingReferral) : null;
+        },
+        write: (p) => AsyncStorage.setItem(PENDING_REFERRAL_RETRY_KEY, JSON.stringify(p)),
+        clear: () => AsyncStorage.removeItem(PENDING_REFERRAL_RETRY_KEY),
+      },
+      register: (p) => registerReferral((url, init) => fetch(url, init), API_BASE, p),
+      now: Date.now(),
+    }).catch(() => {});
+  }, []);
 
   if (!loaded) return null;
 

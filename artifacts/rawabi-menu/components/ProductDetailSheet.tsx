@@ -6,6 +6,7 @@ import {
   Modal,
   ScrollView,
   StyleSheet,
+  Platform,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Image } from "expo-image";
@@ -32,6 +33,14 @@ const ADDON_OPTIONS: { label: string; extra: number }[] = [
   { label: "بدون كشنة", extra: 0 },
   { label: "زيادة كشنة", extra: 0 },
 ];
+
+// Android only. The old layout pinned the footer with position:absolute and reserved a
+// fixed 148px at the bottom of the scroll area. The footer's real height changes with
+// the system font size, Cairo's line height and the navigation bar, so on Android it grew
+// past 148px and hid the calories row and details behind the "add to cart" bar.
+// On Android the footer now sits below the scroll area in normal layout flow, so the
+// scroll area can never extend underneath it. iOS keeps its existing layout.
+const IS_ANDROID = Platform.OS === "android";
 
 const RICE_CATS = new Set(["chicken", "meat", "mains"]);
 const EMPTY_MENU_ITEMS: (MenuItem & { available?: boolean })[] = [];
@@ -218,7 +227,8 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
           </View>
 
           <ScrollView
-            contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 18, paddingBottom: 148, gap: 18 }}
+            style={IS_ANDROID ? styles.scrollAndroid : undefined}
+            contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 18, paddingBottom: IS_ANDROID ? 24 : 148, gap: 18 }}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
           >
@@ -247,8 +257,8 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
 
             {/* ── Calorie Info ── */}
             {item.calories != null && (
-              <View style={calorieStyles.row}>
-                <View style={calorieStyles.badge}>
+              <View style={[calorieStyles.row, IS_ANDROID && calorieStyles.rowAndroid]}>
+                <View style={[calorieStyles.badge, IS_ANDROID && calorieStyles.badgeAndroid]}>
                   <Text style={calorieStyles.icon}>🔥</Text>
                   <Text style={[calorieStyles.value, { color: colors.foreground, fontFamily: F.bold }]}>
                     {item.calories}
@@ -258,7 +268,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
                   </Text>
                 </View>
                 {item.walkingMinutes != null && (
-                  <View style={calorieStyles.badge}>
+                  <View style={[calorieStyles.badge, IS_ANDROID && calorieStyles.badgeAndroid]}>
                     <Text style={calorieStyles.icon}>🚶</Text>
                     <Text style={[calorieStyles.value, { color: colors.foreground, fontFamily: F.bold }]}>
                       {item.walkingMinutes}
@@ -502,7 +512,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
           </ScrollView>
 
           {/* ── Fixed Footer: Qty + Add ── */}
-          <View style={[styles.footer, { backgroundColor: colors.card, borderTopColor: colors.border, paddingBottom: insets.bottom + 14 }]}>
+          <View style={[IS_ANDROID ? styles.footerAndroid : styles.footer, { backgroundColor: colors.card, borderTopColor: colors.border, paddingBottom: insets.bottom + 14 }]}>
             <View style={styles.qtyRow}>
               <TouchableOpacity
                 onPress={() => { if (qty < 99) { setQty(qty + 1); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } }}
@@ -554,6 +564,15 @@ const calorieStyles = StyleSheet.create({
     borderColor: "#ffffff14",
     paddingHorizontal: 12,
     paddingVertical: 8,
+  },
+  rowAndroid: {
+    flexWrap: "wrap",
+  },
+  badgeAndroid: {
+    // Two badges share a line when they fit; on narrow screens or large system fonts the
+    // second one drops to its own line instead of squeezing the text.
+    flexBasis: 130,
+    minWidth: 130,
   },
   icon: {
     fontSize: 16,
@@ -646,6 +665,20 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingVertical: 14,
     gap: 4,
+  },
+  scrollAndroid: {
+    // Take only the height the content needs and shrink (scroll) when the sheet hits
+    // its maximum height.
+    flexGrow: 0,
+    flexShrink: 1,
+  },
+  footerAndroid: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 20,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    gap: 14,
   },
   footer: {
     position: "absolute",

@@ -1,9 +1,17 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
+import { Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { apiGet, apiPut } from "@/constants/api";
 import { SOUND_KEYS } from "@/constants/appSounds";
+import { parseAppearance, resolveStartupAppearance, sameAppearance, type Appearance } from "@/utils/appearanceCache";
 
 const STORAGE_KEY = "@rawabi_app_config_v2";
+
+// Android: the last appearance the server gave (theme, accent, logo background) is kept on
+// the device, so the app looks the same with or without internet. iOS keeps its old flow.
+const KEEP_APPEARANCE_ON_DEVICE = Platform.OS === "android";
+const APPEARANCE_CACHE_KEY = "@rawabi_appearance_cache_v1";
+const FIRST_LAUNCH_WAIT_MS = 2500;
 
 export type BgThemeKey = "dark-brown" | "dark-gray" | "dark-blue" | "dark-green" | "dark-red" | "dark-purple" | "light" | "light-warm";
 
@@ -159,6 +167,25 @@ export const DEFAULT_CONFIG: AppConfig = {
   freeDeliveryThreshold: 0,
 };
 
+const THEME_KEYS = Object.keys(BG_THEMES) as BgThemeKey[];
+
+async function readAppearanceCache(): Promise<Appearance | null> {
+  try {
+    const raw = await AsyncStorage.getItem(APPEARANCE_CACHE_KEY);
+    return raw ? parseAppearance(JSON.parse(raw), THEME_KEYS) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAppearanceCache(appearance: Appearance): void {
+  AsyncStorage.setItem(APPEARANCE_CACHE_KEY, JSON.stringify(appearance)).catch(() => {});
+}
+
+function appearanceOf(config: AppConfig): Appearance {
+  return { bgTheme: config.bgTheme, accentColor: config.accentColor, logoBg: config.logoBg };
+}
+
 interface AppConfigContextValue {
   config: AppConfig;
   loaded: boolean;
@@ -177,7 +204,93 @@ export function AppConfigProvider({ children }: { children: React.ReactNode }) {
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [loaded, setLoaded] = useState(false);
 
+  // Android flow: render from the stored appearance immediately, then let the server correct
+  // it once if the admin changed it. Offline or failed requests leave the stored look alone.
   useEffect(() => {
+    if (!KEEP_APPEARANCE_ON_DEVICE) return;
+    let active = true;
+
+    const syncSoundsFromServer = async () => {
+      try {
+        const sounds = await apiGet<{
+          muted: boolean; order: string; message: string; delivery: string;
+          customOrderUrl: string | null; customMessageUrl: string | null; customDeliveryUrl: string | null;
+        }>("/settings/sounds");
+        await AsyncStorage.setItem(SOUND_KEYS.muted,    String(sounds.muted));
+        await AsyncStorage.setItem(SOUND_KEYS.order,    sounds.order);
+        await AsyncStorage.setItem(SOUND_KEYS.message,  sounds.message);
+        await AsyncStorage.setItem(SOUND_KEYS.delivery, sounds.delivery);
+        if (sounds.customOrderUrl)    await AsyncStorage.setItem(SOUND_KEYS.customOrder,   sounds.customOrderUrl);
+        if (sounds.customMessageUrl)  await AsyncStorage.setItem(SOUND_KEYS.customMessage, sounds.customMessageUrl);
+        if (sounds.customDeliveryUrl) await AsyncStorage.setItem(SOUND_KEYS.customDelivery, sounds.customDeliveryUrl);
+      } catch {}
+    };
+
+    // The non-colour server settings are applied exactly as before.
+    const withServerExtras = (cfg: AppConfig, raw: unknown): AppConfig => {
+      if (!raw || typeof raw !== "object") return cfg;
+      const r = raw as Record<string, unknown>;
+      const next = { ...cfg };
+      if (typeof r.minOrderAmount === "number")        next.minOrderAmount = r.minOrderAmount;
+      if (typeof r.deliveryEnabled === "boolean")      next.deliveryEnabled = r.deliveryEnabled;
+      if (typeof r.deliveryFee === "number")           next.deliveryFee = r.deliveryFee;
+      if (typeof r.freeDeliveryThreshold === "number") next.freeDeliveryThreshold = r.freeDeliveryThreshold;
+      return next;
+    };
+
+    const load = async () => {
+      let local: Partial<AppConfig> = {};
+      try {
+        const raw = await AsyncStorage.getItem(STORAGE_KEY);
+        if (raw) local = JSON.parse(raw);
+      } catch {}
+
+      let remoteRawForExtras: unknown;
+      const startup = await resolveStartupAppearance({
+        readCache: readAppearanceCache,
+        fetchRemote: async () => {
+          const remote = await apiGet<unknown>("/settings/appearance");
+          remoteRawForExtras = remote;
+          return remote;
+        },
+        validThemes: THEME_KEYS,
+        firstLaunchWaitMs: FIRST_LAUNCH_WAIT_MS,
+      });
+      if (!active) return;
+
+      let initialCfg: AppConfig = { ...DEFAULT_CONFIG, ...local };
+      if (startup.initial) {
+        initialCfg = { ...initialCfg, ...startup.initial, bgTheme: startup.initial.bgTheme as BgThemeKey };
+        writeAppearanceCache(startup.initial);
+      }
+      if (startup.remoteRaw !== undefined) initialCfg = withServerExtras(initialCfg, startup.remoteRaw);
+      setConfig(initialCfg);
+      setLoaded(true);
+
+      // Server answer that arrived after the first frame: apply only if it really differs.
+      void startup.later.then((fresh) => {
+        if (!active) return;
+        if (remoteRawForExtras !== undefined) {
+          setConfig((prev) => withServerExtras(prev, remoteRawForExtras));
+        }
+        if (!fresh) return;
+        writeAppearanceCache(fresh);
+        setConfig((prev) =>
+          sameAppearance(appearanceOf(prev), fresh)
+            ? prev
+            : { ...prev, ...fresh, bgTheme: fresh.bgTheme as BgThemeKey },
+        );
+      });
+
+      void syncSoundsFromServer();
+    };
+
+    load();
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (KEEP_APPEARANCE_ON_DEVICE) return;
     const load = async () => {
       // 1. Load local config (layout/size prefs stay local)
       let local: Partial<AppConfig> = {};
@@ -224,6 +337,13 @@ export function AppConfigProvider({ children }: { children: React.ReactNode }) {
       const next = { ...prev, ...partial };
       // Save full config locally
       AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
+      if (
+        KEEP_APPEARANCE_ON_DEVICE &&
+        (partial.bgTheme !== undefined || partial.accentColor !== undefined || partial.logoBg !== undefined)
+      ) {
+        const appearance = parseAppearance(appearanceOf(next), THEME_KEYS);
+        if (appearance) writeAppearanceCache(appearance);
+      }
       // If color/theme/logoBg changed, push to server so all users see it
       if (
         partial.bgTheme !== undefined ||
@@ -249,6 +369,7 @@ export function AppConfigProvider({ children }: { children: React.ReactNode }) {
   const reset = useCallback(async () => {
     setConfig(DEFAULT_CONFIG);
     await AsyncStorage.removeItem(STORAGE_KEY).catch(() => {});
+    if (KEEP_APPEARANCE_ON_DEVICE) writeAppearanceCache(appearanceOf(DEFAULT_CONFIG));
     await apiPut("/settings/appearance", {
       bgTheme:     DEFAULT_CONFIG.bgTheme,
       accentColor: DEFAULT_CONFIG.accentColor,

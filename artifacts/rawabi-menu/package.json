@@ -8,7 +8,10 @@
     "build": "node scripts/build.js",
     "serve": "node server/serve.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:pricing": "node --experimental-strip-types scripts/test-cart-pricing.mts"
+    "test:pricing": "node --experimental-strip-types scripts/test-cart-pricing.mts",
+    "test:quantity": "node --experimental-strip-types scripts/test-cart-quantity.mts",
+    "test:appearance": "node --experimental-strip-types scripts/test-appearance-cache.mts",
+    "test:referral": "node --experimental-strip-types scripts/test-referral-registration.mts"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",

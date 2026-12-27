@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useState, useCallback, useMemo } from "react";
+import React, { createContext, useContext, useState, useCallback, useMemo, useRef } from "react";
 import type { MenuItem } from "@/constants/menu";
 import { addOrMergeCartLine, createCartKey, getCartUnitPrice } from "@/utils/cartPricing";
+import { decrementItemLines, findSingleLineKey, incrementLine } from "@/utils/cartQuantity";
 
 export { createCartKey, getCartUnitPrice } from "@/utils/cartPricing";
 
@@ -28,6 +29,10 @@ interface CartActions {
   addItem: (item: MenuItem, qty?: number, customization?: CartCustomization, unitPrice?: number) => void;
   removeItem: (itemId: string) => void;
   updateQuantity: (itemId: string, quantity: number) => void;
+  /** Lowers the total quantity of a menu item by one (works for items on several cart lines). */
+  decrementItem: (itemId: string) => void;
+  /** Raises the item's only cart line by one. Returns false when it has none or several lines. */
+  incrementSingleLine: (itemId: string) => boolean;
   clearCart: () => void;
 }
 
@@ -74,9 +79,24 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
 
   const clearCart = useCallback(() => setItems([]), []);
 
+  // Read the latest lines without subscribing menu cards to the cart state.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  const decrementItem = useCallback((itemId: string) => {
+    setItems((prev) => decrementItemLines(prev, itemId));
+  }, []);
+
+  const incrementSingleLine = useCallback((itemId: string) => {
+    const cartKey = findSingleLineKey(itemsRef.current, itemId);
+    if (cartKey === null) return false;
+    setItems((prev) => incrementLine(prev, cartKey));
+    return true;
+  }, []);
+
   const actions = useMemo<CartActions>(
-    () => ({ addItem, removeItem, updateQuantity, clearCart }),
-    [addItem, removeItem, updateQuantity, clearCart]
+    () => ({ addItem, removeItem, updateQuantity, decrementItem, incrementSingleLine, clearCart }),
+    [addItem, removeItem, updateQuantity, decrementItem, incrementSingleLine, clearCart]
   );
 
   const totalItems = useMemo(() => items.reduce((s, c) => s + c.quantity, 0), [items]);

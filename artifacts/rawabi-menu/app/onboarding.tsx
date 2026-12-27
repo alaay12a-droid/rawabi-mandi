@@ -23,7 +23,14 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useUser } from "@/context/UserContext";
-import { apiPost } from "@/constants/api";
+import { apiPost, API_BASE } from "@/constants/api";
+import {
+  PENDING_REFERRAL_RETRY_KEY,
+  looksLikeReferralCode,
+  normalizeReferralCode,
+  registerReferral,
+  type PendingReferral,
+} from "@/utils/referralRegistration";
 import { useColors } from "@/hooks/useColors";
 
 type Country = { dialCode: string; flag: string; name: string; localLength: number; hint: string; };
@@ -70,6 +77,10 @@ async function reverseGeocodeArabic(lat: number, lng: number): Promise<string> {
 }
 
 const PENDING_REFERRAL_KEY = "@rawabi_pending_referral";
+// Android: a referral that could not be sent yet (no connection / server asleep) is kept
+// under PENDING_REFERRAL_RETRY_KEY and retried when the app starts (app/(tabs)/_layout.tsx).
+// Android only: optional referral-code box + retry. iOS keeps the original single attempt.
+const REFERRAL_FIELD_AND_RETRY = Platform.OS === "android";
 
 export default function OnboardingScreen() {
   const insets = useSafeAreaInsets();
@@ -83,6 +94,7 @@ export default function OnboardingScreen() {
     const ref = params.ref;
     if (ref) {
       AsyncStorage.setItem(PENDING_REFERRAL_KEY, ref.toUpperCase()).catch(() => {});
+      if (REFERRAL_FIELD_AND_RETRY) setReferralInput(normalizeReferralCode(ref));
     }
   }, [params.ref]);
 
@@ -112,6 +124,7 @@ export default function OnboardingScreen() {
   const [otpLength, setOtpLength] = useState(4);
   const [country, setCountry] = useState<Country>(COUNTRIES[0]);
   const [showCountryPicker, setShowCountryPicker] = useState(false);
+  const [referralInput, setReferralInput] = useState("");
 
   const phoneRef = useRef<TextInput>(null);
   const addressRef = useRef<TextInput>(null);
@@ -246,11 +259,37 @@ export default function OnboardingScreen() {
     setLocLoading(false);
   };
 
+  // Android: typed code wins over the link code. Sends once now; if the connection fails the
+  // referral is stored and retried at the next app start instead of being lost.
+  const submitReferral = async (phoneNumber: string, customerName: string) => {
+    try {
+      const typed = normalizeReferralCode(referralInput);
+      const fromLink = normalizeReferralCode(await AsyncStorage.getItem(PENDING_REFERRAL_KEY));
+      const code = typed || fromLink;
+      if (!code) return;
+      if (!looksLikeReferralCode(code)) {
+        if (typed) Alert.alert("كود الإحالة", "الكود غير صحيح. يبدأ الكود بـ REF.");
+        return;
+      }
+      const outcome = await registerReferral((url, init) => fetch(url, init), API_BASE, { code, phone: phoneNumber, name: customerName });
+      if (outcome.kind === "retry") {
+        const record: PendingReferral = { code, phone: phoneNumber, name: customerName, createdAt: Date.now() };
+        await AsyncStorage.setItem(PENDING_REFERRAL_RETRY_KEY, JSON.stringify(record));
+      } else if (outcome.kind === "rejected" && typed) {
+        Alert.alert("كود الإحالة", outcome.message);
+      }
+      await AsyncStorage.removeItem(PENDING_REFERRAL_KEY);
+    } catch {}
+  };
+
   const handleSave = async () => {
     const trimmedPhone = phone.trim();
     const trimmedName = name.trim();
     await saveUser({ name: trimmedName, phone: trimmedPhone, address: address.trim(), lat, lng });
 
+    if (REFERRAL_FIELD_AND_RETRY) {
+      void submitReferral(trimmedPhone, trimmedName);
+    } else
     // Register pending referral (fire and forget — don't block onboarding)
     AsyncStorage.getItem(PENDING_REFERRAL_KEY).then((refCode) => {
       if (refCode) {
@@ -505,6 +544,20 @@ export default function OnboardingScreen() {
                 textAlign="right"
                 returnKeyType="done"
               />
+
+              {REFERRAL_FIELD_AND_RETRY && (
+                <TextInput
+                  style={styles.input}
+                  placeholder="كود الإحالة (اختياري)"
+                  placeholderTextColor={C.muted}
+                  value={referralInput}
+                  onChangeText={(v) => setReferralInput(v.toUpperCase())}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  textAlign="right"
+                  returnKeyType="done"
+                />
+              )}
 
               {lat && lng && (
                 <TouchableOpacity
