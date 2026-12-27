@@ -1,0 +1,1176 @@
+diff --git a/artifacts/rawabi-menu/app/(tabs)/_layout.tsx b/artifacts/rawabi-menu/app/(tabs)/_layout.tsx
+index 5bfc815..2eab4f4 100644
+--- a/artifacts/rawabi-menu/app/(tabs)/_layout.tsx
++++ b/artifacts/rawabi-menu/app/(tabs)/_layout.tsx
+@@ -1,6 +1,14 @@
+ import { Tabs } from "expo-router";
+-import React from "react";
++import React, { useEffect } from "react";
+ import { Platform } from "react-native";
++import AsyncStorage from "@react-native-async-storage/async-storage";
++import { API_BASE } from "@/constants/api";
++import {
++  PENDING_REFERRAL_RETRY_KEY,
++  registerReferral,
++  retryPendingReferral,
++  type PendingReferral,
++} from "@/utils/referralRegistration";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ import { Feather } from "@expo/vector-icons";
+ import { useOrderBadge } from "@/context/OrderBadgeContext";
+@@ -13,6 +21,23 @@ export default function TabLayout() {
+   const colors = useColors();
+   const insets = useSafeAreaInsets();
+ 
++  // Android: send a referral code that could not be registered earlier (offline / server asleep).
++  useEffect(() => {
++    if (Platform.OS !== "android") return;
++    void retryPendingReferral({
++      store: {
++        read: async () => {
++          const raw = await AsyncStorage.getItem(PENDING_REFERRAL_RETRY_KEY);
++          return raw ? (JSON.parse(raw) as PendingReferral) : null;
++        },
++        write: (p) => AsyncStorage.setItem(PENDING_REFERRAL_RETRY_KEY, JSON.stringify(p)),
++        clear: () => AsyncStorage.removeItem(PENDING_REFERRAL_RETRY_KEY),
++      },
++      register: (p) => registerReferral((url, init) => fetch(url, init), API_BASE, p),
++      now: Date.now(),
++    }).catch(() => {});
++  }, []);
++
+   if (!loaded) return null;
+ 
+   const bottomInset = Platform.OS === "web" ? 0 : insets.bottom;
+diff --git a/artifacts/rawabi-menu/app/onboarding.tsx b/artifacts/rawabi-menu/app/onboarding.tsx
+index 2932b33..b94da72 100644
+--- a/artifacts/rawabi-menu/app/onboarding.tsx
++++ b/artifacts/rawabi-menu/app/onboarding.tsx
+@@ -23,7 +23,14 @@ import {
+ } from "react-native";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ import { useUser } from "@/context/UserContext";
+-import { apiPost } from "@/constants/api";
++import { apiPost, API_BASE } from "@/constants/api";
++import {
++  PENDING_REFERRAL_RETRY_KEY,
++  looksLikeReferralCode,
++  normalizeReferralCode,
++  registerReferral,
++  type PendingReferral,
++} from "@/utils/referralRegistration";
+ import { useColors } from "@/hooks/useColors";
+ 
+ type Country = { dialCode: string; flag: string; name: string; localLength: number; hint: string; };
+@@ -70,6 +77,10 @@ async function reverseGeocodeArabic(lat: number, lng: number): Promise<string> {
+ }
+ 
+ const PENDING_REFERRAL_KEY = "@rawabi_pending_referral";
++// Android: a referral that could not be sent yet (no connection / server asleep) is kept
++// under PENDING_REFERRAL_RETRY_KEY and retried when the app starts (app/(tabs)/_layout.tsx).
++// Android only: optional referral-code box + retry. iOS keeps the original single attempt.
++const REFERRAL_FIELD_AND_RETRY = Platform.OS === "android";
+ 
+ export default function OnboardingScreen() {
+   const insets = useSafeAreaInsets();
+@@ -83,6 +94,7 @@ export default function OnboardingScreen() {
+     const ref = params.ref;
+     if (ref) {
+       AsyncStorage.setItem(PENDING_REFERRAL_KEY, ref.toUpperCase()).catch(() => {});
++      if (REFERRAL_FIELD_AND_RETRY) setReferralInput(normalizeReferralCode(ref));
+     }
+   }, [params.ref]);
+ 
+@@ -112,6 +124,7 @@ export default function OnboardingScreen() {
+   const [otpLength, setOtpLength] = useState(4);
+   const [country, setCountry] = useState<Country>(COUNTRIES[0]);
+   const [showCountryPicker, setShowCountryPicker] = useState(false);
++  const [referralInput, setReferralInput] = useState("");
+ 
+   const phoneRef = useRef<TextInput>(null);
+   const addressRef = useRef<TextInput>(null);
+@@ -246,11 +259,37 @@ export default function OnboardingScreen() {
+     setLocLoading(false);
+   };
+ 
++  // Android: typed code wins over the link code. Sends once now; if the connection fails the
++  // referral is stored and retried at the next app start instead of being lost.
++  const submitReferral = async (phoneNumber: string, customerName: string) => {
++    try {
++      const typed = normalizeReferralCode(referralInput);
++      const fromLink = normalizeReferralCode(await AsyncStorage.getItem(PENDING_REFERRAL_KEY));
++      const code = typed || fromLink;
++      if (!code) return;
++      if (!looksLikeReferralCode(code)) {
++        if (typed) Alert.alert("كود الإحالة", "الكود غير صحيح. يبدأ الكود بـ REF.");
++        return;
++      }
++      const outcome = await registerReferral((url, init) => fetch(url, init), API_BASE, { code, phone: phoneNumber, name: customerName });
++      if (outcome.kind === "retry") {
++        const record: PendingReferral = { code, phone: phoneNumber, name: customerName, createdAt: Date.now() };
++        await AsyncStorage.setItem(PENDING_REFERRAL_RETRY_KEY, JSON.stringify(record));
++      } else if (outcome.kind === "rejected" && typed) {
++        Alert.alert("كود الإحالة", outcome.message);
++      }
++      await AsyncStorage.removeItem(PENDING_REFERRAL_KEY);
++    } catch {}
++  };
++
+   const handleSave = async () => {
+     const trimmedPhone = phone.trim();
+     const trimmedName = name.trim();
+     await saveUser({ name: trimmedName, phone: trimmedPhone, address: address.trim(), lat, lng });
+ 
++    if (REFERRAL_FIELD_AND_RETRY) {
++      void submitReferral(trimmedPhone, trimmedName);
++    } else
+     // Register pending referral (fire and forget — don't block onboarding)
+     AsyncStorage.getItem(PENDING_REFERRAL_KEY).then((refCode) => {
+       if (refCode) {
+@@ -506,6 +545,20 @@ export default function OnboardingScreen() {
+                 returnKeyType="done"
+               />
+ 
++              {REFERRAL_FIELD_AND_RETRY && (
++                <TextInput
++                  style={styles.input}
++                  placeholder="كود الإحالة (اختياري)"
++                  placeholderTextColor={C.muted}
++                  value={referralInput}
++                  onChangeText={(v) => setReferralInput(v.toUpperCase())}
++                  autoCapitalize="characters"
++                  autoCorrect={false}
++                  textAlign="right"
++                  returnKeyType="done"
++                />
++              )}
++
+               {lat && lng && (
+                 <TouchableOpacity
+                   onPress={() => setMapPickerVisible(true)}
+diff --git a/artifacts/rawabi-menu/components/MenuItemCard.tsx b/artifacts/rawabi-menu/components/MenuItemCard.tsx
+index a019ca7..49989b0 100644
+--- a/artifacts/rawabi-menu/components/MenuItemCard.tsx
++++ b/artifacts/rawabi-menu/components/MenuItemCard.tsx
+@@ -5,6 +5,7 @@ import {
+   TouchableOpacity,
+   StyleSheet,
+   Linking,
++  Platform,
+ } from "react-native";
+ import { Image } from "expo-image";
+ import { Feather } from "@expo/vector-icons";
+@@ -15,6 +16,11 @@ import { MenuItem, FOOD_IMAGES } from "@/constants/menu";
+ import { itemNeedsCustomization } from "@/components/ProductDetailSheet";
+ import { isExplicitChickenSizeProduct } from "@/utils/chickenSizeVariants";
+ 
++// Android: every item shows (−) quantity (+). Items that have sizes/options used to show
++// only (+) and a count, so they could not be reduced or removed from the menu list.
++// iOS keeps its previous controls untouched.
++const ANDROID_QTY_CONTROLS = Platform.OS === "android";
++
+ const F = {
+   regular: "Cairo_400Regular",
+   semi: "Cairo_600SemiBold",
+@@ -35,7 +41,7 @@ interface Props {
+ 
+ function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, onToggleFavorite, whatsapp }: Props) {
+   const colors = useColors();
+-  const { addItem, updateQuantity } = useCartActions();
++  const { addItem, updateQuantity, decrementItem, incrementSingleLine } = useCartActions();
+ 
+   const inCart = quantity > 0;
+   const isDhabiha = item.price === 0;
+@@ -68,17 +74,28 @@ function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, o
+     }
+     // If item has sizes/options, open detail sheet instead of adding directly
+     if (hasOptions) {
++      // Android: an item already in the cart on a single line is raised in place;
++      // with no line yet, or several (different options), the options sheet opens.
++      if (ANDROID_QTY_CONTROLS && quantity > 0 && incrementSingleLine(item.id)) {
++        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
++        return;
++      }
+       onPress?.();
+       return;
+     }
+     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+     addItem(item);
+-  }, [isUnavailable, atStockLimit, isDhabiha, isEn, displayName, item, whatsapp, addItem, hasOptions, onPress]);
++  }, [isUnavailable, atStockLimit, isDhabiha, isEn, displayName, item, whatsapp, addItem, hasOptions, onPress, quantity, incrementSingleLine]);
+ 
+   const handleDecrease = useCallback(() => {
+     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
++    if (ANDROID_QTY_CONTROLS) {
++      // Works for every item, including ones on several cart lines; reaching zero removes it.
++      decrementItem(item.id);
++      return;
++    }
+     updateQuantity(item.id, quantity - 1);
+-  }, [updateQuantity, item.id, quantity]);
++  }, [updateQuantity, decrementItem, item.id, quantity]);
+ 
+   const handleToggleFav = useCallback(() => {
+     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+@@ -153,7 +170,7 @@ function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, o
+             </Text>
+           ) : null}
+ 
+-          <View style={styles.bottomRow}>
++          <View style={[styles.bottomRow, ANDROID_QTY_CONTROLS && styles.bottomRowAndroid]}>
+             {isUnavailable ? (
+               <View style={[styles.addBtn, { backgroundColor: colors.isLight ? "#E0D0C0" : "#3A2A1A" }]}>
+                 <Feather name="x" size={16} color={colors.mutedForeground} />
+@@ -175,7 +192,7 @@ function MenuItemCardInner({ item, quantity, onPress, isEn, isFavorite: faved, o
+               >
+                 <Feather name="plus" size={18} color={atStockLimit ? colors.mutedForeground : "#fff"} />
+               </TouchableOpacity>
+-            ) : hasOptions ? (
++            ) : hasOptions && !ANDROID_QTY_CONTROLS ? (
+               <View style={styles.qtyGroup}>
+                 <TouchableOpacity
+                   onPress={handleAdd}
+@@ -280,6 +297,11 @@ const styles = StyleSheet.create({
+     justifyContent: "space-between",
+     marginTop: 8,
+   },
++  bottomRowAndroid: {
++    // The row hugs its content (infoBlock is flex-end), so long prices like 1500
++    // used to touch the quantity bubble.
++    gap: 12,
++  },
+   addBtn: {
+     width: 40,
+     height: 40,
+diff --git a/artifacts/rawabi-menu/components/ProductDetailSheet.tsx b/artifacts/rawabi-menu/components/ProductDetailSheet.tsx
+index b85a242..1c5fa24 100644
+--- a/artifacts/rawabi-menu/components/ProductDetailSheet.tsx
++++ b/artifacts/rawabi-menu/components/ProductDetailSheet.tsx
+@@ -6,6 +6,7 @@ import {
+   Modal,
+   ScrollView,
+   StyleSheet,
++  Platform,
+ } from "react-native";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ import { Image } from "expo-image";
+@@ -33,6 +34,14 @@ const ADDON_OPTIONS: { label: string; extra: number }[] = [
+   { label: "زيادة كشنة", extra: 0 },
+ ];
+ 
++// Android only. The old layout pinned the footer with position:absolute and reserved a
++// fixed 148px at the bottom of the scroll area. The footer's real height changes with
++// the system font size, Cairo's line height and the navigation bar, so on Android it grew
++// past 148px and hid the calories row and details behind the "add to cart" bar.
++// On Android the footer now sits below the scroll area in normal layout flow, so the
++// scroll area can never extend underneath it. iOS keeps its existing layout.
++const IS_ANDROID = Platform.OS === "android";
++
+ const RICE_CATS = new Set(["chicken", "meat", "mains"]);
+ const EMPTY_MENU_ITEMS: (MenuItem & { available?: boolean })[] = [];
+ 
+@@ -218,7 +227,8 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
+           </View>
+ 
+           <ScrollView
+-            contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 18, paddingBottom: 148, gap: 18 }}
++            style={IS_ANDROID ? styles.scrollAndroid : undefined}
++            contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 18, paddingBottom: IS_ANDROID ? 24 : 148, gap: 18 }}
+             showsVerticalScrollIndicator={false}
+             keyboardShouldPersistTaps="handled"
+           >
+@@ -247,8 +257,8 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
+ 
+             {/* ── Calorie Info ── */}
+             {item.calories != null && (
+-              <View style={calorieStyles.row}>
+-                <View style={calorieStyles.badge}>
++              <View style={[calorieStyles.row, IS_ANDROID && calorieStyles.rowAndroid]}>
++                <View style={[calorieStyles.badge, IS_ANDROID && calorieStyles.badgeAndroid]}>
+                   <Text style={calorieStyles.icon}>🔥</Text>
+                   <Text style={[calorieStyles.value, { color: colors.foreground, fontFamily: F.bold }]}>
+                     {item.calories}
+@@ -258,7 +268,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
+                   </Text>
+                 </View>
+                 {item.walkingMinutes != null && (
+-                  <View style={calorieStyles.badge}>
++                  <View style={[calorieStyles.badge, IS_ANDROID && calorieStyles.badgeAndroid]}>
+                     <Text style={calorieStyles.icon}>🚶</Text>
+                     <Text style={[calorieStyles.value, { color: colors.foreground, fontFamily: F.bold }]}>
+                       {item.walkingMinutes}
+@@ -502,7 +512,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
+           </ScrollView>
+ 
+           {/* ── Fixed Footer: Qty + Add ── */}
+-          <View style={[styles.footer, { backgroundColor: colors.card, borderTopColor: colors.border, paddingBottom: insets.bottom + 14 }]}>
++          <View style={[IS_ANDROID ? styles.footerAndroid : styles.footer, { backgroundColor: colors.card, borderTopColor: colors.border, paddingBottom: insets.bottom + 14 }]}>
+             <View style={styles.qtyRow}>
+               <TouchableOpacity
+                 onPress={() => { if (qty < 99) { setQty(qty + 1); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } }}
+@@ -555,6 +565,15 @@ const calorieStyles = StyleSheet.create({
+     paddingHorizontal: 12,
+     paddingVertical: 8,
+   },
++  rowAndroid: {
++    flexWrap: "wrap",
++  },
++  badgeAndroid: {
++    // Two badges share a line when they fit; on narrow screens or large system fonts the
++    // second one drops to its own line instead of squeezing the text.
++    flexBasis: 130,
++    minWidth: 130,
++  },
+   icon: {
+     fontSize: 16,
+   },
+@@ -647,6 +666,20 @@ const styles = StyleSheet.create({
+     paddingVertical: 14,
+     gap: 4,
+   },
++  scrollAndroid: {
++    // Take only the height the content needs and shrink (scroll) when the sheet hits
++    // its maximum height.
++    flexGrow: 0,
++    flexShrink: 1,
++  },
++  footerAndroid: {
++    flexDirection: "row",
++    alignItems: "center",
++    paddingHorizontal: 20,
++    paddingTop: 14,
++    borderTopWidth: 1,
++    gap: 14,
++  },
+   footer: {
+     position: "absolute",
+     bottom: 0,
+diff --git a/artifacts/rawabi-menu/context/AppConfigContext.tsx b/artifacts/rawabi-menu/context/AppConfigContext.tsx
+index 7f82280..cf811c7 100644
+--- a/artifacts/rawabi-menu/context/AppConfigContext.tsx
++++ b/artifacts/rawabi-menu/context/AppConfigContext.tsx
+@@ -1,10 +1,18 @@
+ import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
++import { Platform } from "react-native";
+ import AsyncStorage from "@react-native-async-storage/async-storage";
+ import { apiGet, apiPut } from "@/constants/api";
+ import { SOUND_KEYS } from "@/constants/appSounds";
++import { parseAppearance, resolveStartupAppearance, sameAppearance, type Appearance } from "@/utils/appearanceCache";
+ 
+ const STORAGE_KEY = "@rawabi_app_config_v2";
+ 
++// Android: the last appearance the server gave (theme, accent, logo background) is kept on
++// the device, so the app looks the same with or without internet. iOS keeps its old flow.
++const KEEP_APPEARANCE_ON_DEVICE = Platform.OS === "android";
++const APPEARANCE_CACHE_KEY = "@rawabi_appearance_cache_v1";
++const FIRST_LAUNCH_WAIT_MS = 2500;
++
+ export type BgThemeKey = "dark-brown" | "dark-gray" | "dark-blue" | "dark-green" | "dark-red" | "dark-purple" | "light" | "light-warm";
+ 
+ export interface BgTheme {
+@@ -159,6 +167,25 @@ export const DEFAULT_CONFIG: AppConfig = {
+   freeDeliveryThreshold: 0,
+ };
+ 
++const THEME_KEYS = Object.keys(BG_THEMES) as BgThemeKey[];
++
++async function readAppearanceCache(): Promise<Appearance | null> {
++  try {
++    const raw = await AsyncStorage.getItem(APPEARANCE_CACHE_KEY);
++    return raw ? parseAppearance(JSON.parse(raw), THEME_KEYS) : null;
++  } catch {
++    return null;
++  }
++}
++
++function writeAppearanceCache(appearance: Appearance): void {
++  AsyncStorage.setItem(APPEARANCE_CACHE_KEY, JSON.stringify(appearance)).catch(() => {});
++}
++
++function appearanceOf(config: AppConfig): Appearance {
++  return { bgTheme: config.bgTheme, accentColor: config.accentColor, logoBg: config.logoBg };
++}
++
+ interface AppConfigContextValue {
+   config: AppConfig;
+   loaded: boolean;
+@@ -177,7 +204,93 @@ export function AppConfigProvider({ children }: { children: React.ReactNode }) {
+   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
+   const [loaded, setLoaded] = useState(false);
+ 
++  // Android flow: render from the stored appearance immediately, then let the server correct
++  // it once if the admin changed it. Offline or failed requests leave the stored look alone.
++  useEffect(() => {
++    if (!KEEP_APPEARANCE_ON_DEVICE) return;
++    let active = true;
++
++    const syncSoundsFromServer = async () => {
++      try {
++        const sounds = await apiGet<{
++          muted: boolean; order: string; message: string; delivery: string;
++          customOrderUrl: string | null; customMessageUrl: string | null; customDeliveryUrl: string | null;
++        }>("/settings/sounds");
++        await AsyncStorage.setItem(SOUND_KEYS.muted,    String(sounds.muted));
++        await AsyncStorage.setItem(SOUND_KEYS.order,    sounds.order);
++        await AsyncStorage.setItem(SOUND_KEYS.message,  sounds.message);
++        await AsyncStorage.setItem(SOUND_KEYS.delivery, sounds.delivery);
++        if (sounds.customOrderUrl)    await AsyncStorage.setItem(SOUND_KEYS.customOrder,   sounds.customOrderUrl);
++        if (sounds.customMessageUrl)  await AsyncStorage.setItem(SOUND_KEYS.customMessage, sounds.customMessageUrl);
++        if (sounds.customDeliveryUrl) await AsyncStorage.setItem(SOUND_KEYS.customDelivery, sounds.customDeliveryUrl);
++      } catch {}
++    };
++
++    // The non-colour server settings are applied exactly as before.
++    const withServerExtras = (cfg: AppConfig, raw: unknown): AppConfig => {
++      if (!raw || typeof raw !== "object") return cfg;
++      const r = raw as Record<string, unknown>;
++      const next = { ...cfg };
++      if (typeof r.minOrderAmount === "number")        next.minOrderAmount = r.minOrderAmount;
++      if (typeof r.deliveryEnabled === "boolean")      next.deliveryEnabled = r.deliveryEnabled;
++      if (typeof r.deliveryFee === "number")           next.deliveryFee = r.deliveryFee;
++      if (typeof r.freeDeliveryThreshold === "number") next.freeDeliveryThreshold = r.freeDeliveryThreshold;
++      return next;
++    };
++
++    const load = async () => {
++      let local: Partial<AppConfig> = {};
++      try {
++        const raw = await AsyncStorage.getItem(STORAGE_KEY);
++        if (raw) local = JSON.parse(raw);
++      } catch {}
++
++      let remoteRawForExtras: unknown;
++      const startup = await resolveStartupAppearance({
++        readCache: readAppearanceCache,
++        fetchRemote: async () => {
++          const remote = await apiGet<unknown>("/settings/appearance");
++          remoteRawForExtras = remote;
++          return remote;
++        },
++        validThemes: THEME_KEYS,
++        firstLaunchWaitMs: FIRST_LAUNCH_WAIT_MS,
++      });
++      if (!active) return;
++
++      let initialCfg: AppConfig = { ...DEFAULT_CONFIG, ...local };
++      if (startup.initial) {
++        initialCfg = { ...initialCfg, ...startup.initial, bgTheme: startup.initial.bgTheme as BgThemeKey };
++        writeAppearanceCache(startup.initial);
++      }
++      if (startup.remoteRaw !== undefined) initialCfg = withServerExtras(initialCfg, startup.remoteRaw);
++      setConfig(initialCfg);
++      setLoaded(true);
++
++      // Server answer that arrived after the first frame: apply only if it really differs.
++      void startup.later.then((fresh) => {
++        if (!active) return;
++        if (remoteRawForExtras !== undefined) {
++          setConfig((prev) => withServerExtras(prev, remoteRawForExtras));
++        }
++        if (!fresh) return;
++        writeAppearanceCache(fresh);
++        setConfig((prev) =>
++          sameAppearance(appearanceOf(prev), fresh)
++            ? prev
++            : { ...prev, ...fresh, bgTheme: fresh.bgTheme as BgThemeKey },
++        );
++      });
++
++      void syncSoundsFromServer();
++    };
++
++    load();
++    return () => { active = false; };
++  }, []);
++
+   useEffect(() => {
++    if (KEEP_APPEARANCE_ON_DEVICE) return;
+     const load = async () => {
+       // 1. Load local config (layout/size prefs stay local)
+       let local: Partial<AppConfig> = {};
+@@ -224,6 +337,13 @@ export function AppConfigProvider({ children }: { children: React.ReactNode }) {
+       const next = { ...prev, ...partial };
+       // Save full config locally
+       AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
++      if (
++        KEEP_APPEARANCE_ON_DEVICE &&
++        (partial.bgTheme !== undefined || partial.accentColor !== undefined || partial.logoBg !== undefined)
++      ) {
++        const appearance = parseAppearance(appearanceOf(next), THEME_KEYS);
++        if (appearance) writeAppearanceCache(appearance);
++      }
+       // If color/theme/logoBg changed, push to server so all users see it
+       if (
+         partial.bgTheme !== undefined ||
+@@ -249,6 +369,7 @@ export function AppConfigProvider({ children }: { children: React.ReactNode }) {
+   const reset = useCallback(async () => {
+     setConfig(DEFAULT_CONFIG);
+     await AsyncStorage.removeItem(STORAGE_KEY).catch(() => {});
++    if (KEEP_APPEARANCE_ON_DEVICE) writeAppearanceCache(appearanceOf(DEFAULT_CONFIG));
+     await apiPut("/settings/appearance", {
+       bgTheme:     DEFAULT_CONFIG.bgTheme,
+       accentColor: DEFAULT_CONFIG.accentColor,
+diff --git a/artifacts/rawabi-menu/context/CartContext.tsx b/artifacts/rawabi-menu/context/CartContext.tsx
+index 2115d80..8b739bd 100644
+--- a/artifacts/rawabi-menu/context/CartContext.tsx
++++ b/artifacts/rawabi-menu/context/CartContext.tsx
+@@ -1,6 +1,7 @@
+-import React, { createContext, useContext, useState, useCallback, useMemo } from "react";
++import React, { createContext, useContext, useState, useCallback, useMemo, useRef } from "react";
+ import type { MenuItem } from "@/constants/menu";
+ import { addOrMergeCartLine, createCartKey, getCartUnitPrice } from "@/utils/cartPricing";
++import { decrementItemLines, findSingleLineKey, incrementLine } from "@/utils/cartQuantity";
+ 
+ export { createCartKey, getCartUnitPrice } from "@/utils/cartPricing";
+ 
+@@ -28,6 +29,10 @@ interface CartActions {
+   addItem: (item: MenuItem, qty?: number, customization?: CartCustomization, unitPrice?: number) => void;
+   removeItem: (itemId: string) => void;
+   updateQuantity: (itemId: string, quantity: number) => void;
++  /** Lowers the total quantity of a menu item by one (works for items on several cart lines). */
++  decrementItem: (itemId: string) => void;
++  /** Raises the item's only cart line by one. Returns false when it has none or several lines. */
++  incrementSingleLine: (itemId: string) => boolean;
+   clearCart: () => void;
+ }
+ 
+@@ -74,9 +79,24 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
+ 
+   const clearCart = useCallback(() => setItems([]), []);
+ 
++  // Read the latest lines without subscribing menu cards to the cart state.
++  const itemsRef = useRef(items);
++  itemsRef.current = items;
++
++  const decrementItem = useCallback((itemId: string) => {
++    setItems((prev) => decrementItemLines(prev, itemId));
++  }, []);
++
++  const incrementSingleLine = useCallback((itemId: string) => {
++    const cartKey = findSingleLineKey(itemsRef.current, itemId);
++    if (cartKey === null) return false;
++    setItems((prev) => incrementLine(prev, cartKey));
++    return true;
++  }, []);
++
+   const actions = useMemo<CartActions>(
+-    () => ({ addItem, removeItem, updateQuantity, clearCart }),
+-    [addItem, removeItem, updateQuantity, clearCart]
++    () => ({ addItem, removeItem, updateQuantity, decrementItem, incrementSingleLine, clearCart }),
++    [addItem, removeItem, updateQuantity, decrementItem, incrementSingleLine, clearCart]
+   );
+ 
+   const totalItems = useMemo(() => items.reduce((s, c) => s + c.quantity, 0), [items]);
+diff --git a/artifacts/rawabi-menu/hooks/useColors.ts b/artifacts/rawabi-menu/hooks/useColors.ts
+index bab2d8a..79aa724 100644
+--- a/artifacts/rawabi-menu/hooks/useColors.ts
++++ b/artifacts/rawabi-menu/hooks/useColors.ts
+@@ -1,4 +1,5 @@
+ import { useMemo } from "react";
++import { Platform } from "react-native";
+ import { useAppConfig, BG_THEMES } from "@/context/AppConfigContext";
+ import colors from "@/constants/colors";
+ 
+@@ -7,7 +8,9 @@ export function useColors() {
+   const palette = colors.light;
+ 
+   return useMemo(() => {
+-    if (!loaded) {
++    // Android: config already holds the stored (or default) look from the first frame, so the
++    // dark placeholder below is never shown there; it used to flash before the real theme.
++    if (!loaded && Platform.OS !== "android") {
+       return { ...palette, radius: colors.radius, isLight: false, logoBg: "#1F130A" };
+     }
+     const themeColors = BG_THEMES[config.bgTheme] ?? BG_THEMES["dark-brown"];
+diff --git a/artifacts/rawabi-menu/package.json b/artifacts/rawabi-menu/package.json
+index b5019da..8d2198b 100644
+--- a/artifacts/rawabi-menu/package.json
++++ b/artifacts/rawabi-menu/package.json
+@@ -8,7 +8,10 @@
+     "build": "node scripts/build.js",
+     "serve": "node server/serve.js",
+     "typecheck": "tsc -p tsconfig.json --noEmit",
+-    "test:pricing": "node --experimental-strip-types scripts/test-cart-pricing.mts"
++    "test:pricing": "node --experimental-strip-types scripts/test-cart-pricing.mts",
++    "test:quantity": "node --experimental-strip-types scripts/test-cart-quantity.mts",
++    "test:appearance": "node --experimental-strip-types scripts/test-appearance-cache.mts",
++    "test:referral": "node --experimental-strip-types scripts/test-referral-registration.mts"
+   },
+   "devDependencies": {
+     "@babel/core": "^7.25.2",
+diff --git a/artifacts/rawabi-menu/scripts/test-appearance-cache.mts b/artifacts/rawabi-menu/scripts/test-appearance-cache.mts
+new file mode 100644
+index 0000000..8f4c912
+--- /dev/null
++++ b/artifacts/rawabi-menu/scripts/test-appearance-cache.mts
+@@ -0,0 +1,120 @@
++import assert from "node:assert/strict";
++import {
++  parseAppearance,
++  resolveStartupAppearance,
++  sameAppearance,
++  type Appearance,
++} from "../utils/appearanceCache.ts";
++
++const THEMES = ["dark-brown", "light", "light-warm"] as const;
++const brand: Appearance = { bgTheme: "light", accentColor: "#EF4444", logoBg: "#FFFFFF" };
++const changed: Appearance = { bgTheme: "dark-brown", accentColor: "#E8920C", logoBg: "#FFFFFF" };
++const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
++const tick = () => sleep(5);
++
++// ── validation ──
++assert.deepEqual(parseAppearance({ ...brand, extra: 1 }, THEMES), brand);
++assert.equal(parseAppearance(null, THEMES), null);
++assert.equal(parseAppearance("light", THEMES), null);
++assert.equal(parseAppearance({ ...brand, bgTheme: "neon" }, THEMES), null, "unknown theme rejected");
++assert.equal(parseAppearance({ ...brand, accentColor: "red" }, THEMES), null, "non-hex colour rejected");
++assert.equal(parseAppearance({ ...brand, logoBg: undefined }, THEMES), null);
++assert.equal(parseAppearance({ bgTheme: "light" }, THEMES), null, "partial response rejected");
++assert.ok(sameAppearance(brand, { ...brand }));
++assert.ok(!sameAppearance(brand, changed));
++assert.ok(sameAppearance(null, null));
++assert.ok(!sameAppearance(brand, null));
++
++const base = { validThemes: THEMES, firstLaunchWaitMs: 40 };
++
++// ── 1. Offline, appearance stored: brand colours from the first frame, nothing replaces them ──
++{
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => brand,
++    fetchRemote: async () => { throw new Error("Network request failed"); },
++  });
++  assert.deepEqual(r.initial, brand, "offline start uses the stored brand colours, not defaults");
++  assert.equal(await r.later, null, "failed request never overrides the stored look");
++}
++
++// ── 2. Online, same as stored: no change at all (no flash) ──
++{
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => brand,
++    fetchRemote: async () => ({ ...brand, minOrderAmount: 0 }),
++  });
++  assert.deepEqual(r.initial, brand);
++  assert.ok(sameAppearance(await r.later, r.initial), "server answer equals what is on screen");
++}
++
++// ── 3. Online, admin changed the theme: stored look first, then the new one once ──
++{
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => brand,
++    fetchRemote: async () => { await tick(); return changed; },
++  });
++  assert.deepEqual(r.initial, brand);
++  assert.deepEqual(await r.later, changed);
++}
++
++// ── 4. Storage unreadable: behaves like first launch ──
++{
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => { throw new Error("storage"); },
++    fetchRemote: async () => brand,
++  });
++  assert.deepEqual(r.initial, brand);
++}
++
++// ── 5. First launch, server answers in time: first frame already correct ──
++{
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => null,
++    fetchRemote: async () => { await tick(); return brand; },
++  });
++  assert.deepEqual(r.initial, brand);
++  assert.equal(await r.later, null, "nothing left to apply later");
++  assert.ok(r.remoteRaw, "raw response handed back for the other settings");
++}
++
++// ── 6. First launch, offline: defaults (initial null), no crash, nothing later ──
++{
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => null,
++    fetchRemote: async () => { throw new Error("offline"); },
++  });
++  assert.equal(r.initial, null);
++  assert.equal(await r.later, null);
++}
++
++// ── 7. First launch, slow server: start with defaults after the wait, then correct once ──
++{
++  const started = Date.now();
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => null,
++    fetchRemote: async () => { await sleep(150); return brand; },
++  });
++  assert.equal(r.initial, null);
++  assert.ok(Date.now() - started < 140, "startup is not held hostage by a slow server");
++  assert.deepEqual(await r.later, brand);
++}
++
++// ── 8. Garbage from the server never replaces a good stored look ──
++{
++  const r = await resolveStartupAppearance({
++    ...base,
++    readCache: async () => brand,
++    fetchRemote: async () => ({ bgTheme: "???", accentColor: 5 }),
++  });
++  assert.deepEqual(r.initial, brand);
++  assert.equal(await r.later, null);
++}
++
++console.log("appearance cache regression tests passed");
+diff --git a/artifacts/rawabi-menu/scripts/test-cart-quantity.mts b/artifacts/rawabi-menu/scripts/test-cart-quantity.mts
+new file mode 100644
+index 0000000..6818271
+--- /dev/null
++++ b/artifacts/rawabi-menu/scripts/test-cart-quantity.mts
+@@ -0,0 +1,73 @@
++import assert from "node:assert/strict";
++import { addOrMergeCartLine } from "../utils/cartPricing.ts";
++import {
++  decrementItemLines,
++  findSingleLineKey,
++  incrementLine,
++  totalQuantityForItem,
++} from "../utils/cartQuantity.ts";
++
++const tays = { id: "tays", price: 1500 };
++const rice = { id: "rice", price: 7 };
++const lamb = { id: "lamb", price: 90 };
++
++// ── Tays (item with a customization line): add 1 → decrement → removed ──
++let cart = addOrMergeCartLine([], tays, 1, { variantId: "tays:base", unitPrice: 1500 }, 1500);
++assert.equal(totalQuantityForItem(cart, "tays"), 1);
++cart = decrementItemLines(cart, "tays");
++assert.equal(cart.length, 0, "quantity 1 → minus removes the item from the cart");
++assert.equal(totalQuantityForItem(cart, "tays"), 0);
++
++// ── Tays: 3 on one line, minus walks 3 → 2 → 1 → removed ──
++cart = addOrMergeCartLine([], lamb, 3, { variantId: "lamb:base", unitPrice: 90 }, 90);
++cart = decrementItemLines(cart, "lamb");
++assert.equal(cart[0].quantity, 2);
++cart = decrementItemLines(cart, "lamb");
++assert.equal(cart[0].quantity, 1);
++cart = decrementItemLines(cart, "lamb");
++assert.equal(cart.length, 0);
++
++// ── Plus on a single existing line raises that line ──
++cart = addOrMergeCartLine([], tays, 1, { variantId: "tays:base", unitPrice: 1500 }, 1500);
++const onlyKey = findSingleLineKey(cart, "tays");
++assert.ok(onlyKey, "single line is found");
++cart = incrementLine(cart, onlyKey!);
++assert.equal(cart[0].quantity, 2);
++assert.equal(cart.length, 1);
++
++// ── Several lines of the same item: no single line, minus reduces the newest ──
++cart = addOrMergeCartLine([], tays, 2, { size: "كبير", variantId: "tays:size:كبير", unitPrice: 1700 }, 1700);
++cart = addOrMergeCartLine(cart, tays, 1, { size: "وسط", variantId: "tays:size:وسط", unitPrice: 1500 }, 1500);
++assert.equal(findSingleLineKey(cart, "tays"), null, "two lines → plus must open the options sheet");
++assert.equal(totalQuantityForItem(cart, "tays"), 3);
++cart = decrementItemLines(cart, "tays");
++assert.equal(cart.length, 1, "newest line (quantity 1) removed first");
++assert.equal(cart[0].customization?.size, "كبير");
++assert.equal(totalQuantityForItem(cart, "tays"), 2);
++
++// ── Other items are never touched ──
++cart = addOrMergeCartLine(cart, rice, 1);
++const before = cart.find((line) => line.item.id === "rice");
++cart = decrementItemLines(cart, "tays");
++cart = decrementItemLines(cart, "tays");
++assert.equal(totalQuantityForItem(cart, "tays"), 0);
++assert.equal(cart.length, 1);
++assert.deepEqual(cart[0], before, "rice line is untouched");
++
++// ── Rice (plain item) keeps working: add, add, minus, minus ──
++cart = addOrMergeCartLine([], rice, 1);
++cart = addOrMergeCartLine(cart, rice, 1);
++assert.equal(cart[0].quantity, 2);
++cart = decrementItemLines(cart, "rice");
++assert.equal(cart[0].quantity, 1);
++cart = decrementItemLines(cart, "rice");
++assert.equal(cart.length, 0);
++
++// ── Edge cases: unknown item / empty cart / unknown key change nothing ──
++assert.deepEqual(decrementItemLines([], "x"), []);
++cart = addOrMergeCartLine([], rice, 1);
++assert.equal(decrementItemLines(cart, "missing"), cart);
++assert.equal(incrementLine(cart, "missing"), cart);
++assert.equal(findSingleLineKey(cart, "missing"), null);
++
++console.log("cart quantity regression tests passed");
+diff --git a/artifacts/rawabi-menu/scripts/test-referral-registration.mts b/artifacts/rawabi-menu/scripts/test-referral-registration.mts
+new file mode 100644
+index 0000000..a54f596
+--- /dev/null
++++ b/artifacts/rawabi-menu/scripts/test-referral-registration.mts
+@@ -0,0 +1,92 @@
++import assert from "node:assert/strict";
++import {
++  PENDING_MAX_AGE_MS,
++  looksLikeReferralCode,
++  normalizeReferralCode,
++  registerReferral,
++  retryPendingReferral,
++  type PendingReferral,
++  type RegisterOutcome,
++} from "../utils/referralRegistration.ts";
++
++const BASE = "https://example.test";
++const person = { code: "REF123456", phone: "512345678", name: "علي" };
++const reply = (status: number, body: unknown = {}) => async () => ({ status, json: async () => body });
++
++// ── code cleaning ──
++assert.equal(normalizeReferralCode("  ref 123-456 "), "REF123456");
++assert.equal(normalizeReferralCode(null), "");
++assert.ok(looksLikeReferralCode("REF123456"));
++assert.ok(!looksLikeReferralCode("ABC123456"));
++assert.ok(!looksLikeReferralCode("REF"));
++assert.ok(!looksLikeReferralCode(""));
++
++// ── outcomes ──
++assert.deepEqual(await registerReferral(reply(201), BASE, person), { kind: "done" });
++assert.deepEqual(await registerReferral(reply(200, { alreadyReferred: true }), BASE, person), { kind: "done" });
++const missing = await registerReferral(reply(404, { error: "كود الإحالة غير موجود" }), BASE, person);
++assert.equal(missing.kind, "rejected");
++assert.equal(missing.kind === "rejected" && missing.message, "كود الإحالة غير موجود");
++assert.equal((await registerReferral(reply(403, { error: "off" }), BASE, person)).kind, "rejected");
++assert.equal((await registerReferral(reply(400, { error: "لا يمكن إحالة نفسك" }), BASE, person)).kind, "rejected");
++const noBody = await registerReferral(async () => ({ status: 404, json: async () => { throw new Error("no json"); } }), BASE, person);
++assert.equal(noBody.kind === "rejected" && noBody.message.length > 0, true, "rejected always has a message");
++assert.deepEqual(await registerReferral(reply(502), BASE, person), { kind: "retry" }, "server waking up → retry");
++assert.deepEqual(await registerReferral(reply(500), BASE, person), { kind: "retry" });
++assert.deepEqual(await registerReferral(reply(429), BASE, person), { kind: "retry" });
++assert.deepEqual(
++  await registerReferral(async () => { throw new Error("Network request failed"); }, BASE, person),
++  { kind: "retry" },
++  "offline → retry",
++);
++
++// request shape
++let seen: { url: string; body: string } | null = null;
++await registerReferral(async (url, init) => { seen = { url, body: init.body }; return { status: 201, json: async () => ({}) }; }, BASE, person);
++assert.equal(seen!.url, `${BASE}/api/referrals/register`);
++assert.deepEqual(JSON.parse(seen!.body), { referralCode: "REF123456", referredPhone: "512345678", referredName: "علي" });
++
++// ── retry runner ──
++function makeStore(initial: PendingReferral | null) {
++  let value = initial;
++  return {
++    get value() { return value; },
++    store: {
++      read: async () => value,
++      write: async (p: PendingReferral) => { value = p; },
++      clear: async () => { value = null; },
++    },
++  };
++}
++const NOW = 1_800_000_000_000;
++const fresh: PendingReferral = { ...person, createdAt: NOW - 1000 };
++const run = (s: ReturnType<typeof makeStore>, outcome: RegisterOutcome) =>
++  retryPendingReferral({ store: s.store, register: async () => outcome, now: NOW });
++
++{ const s = makeStore(null); assert.equal(await run(s, { kind: "done" }), "none"); }
++{ const s = makeStore(fresh); assert.equal(await run(s, { kind: "done" }), "done"); assert.equal(s.value, null, "cleared after success"); }
++{ const s = makeStore(fresh); assert.equal(await run(s, { kind: "rejected", message: "x" }), "rejected"); assert.equal(s.value, null, "cleared after definitive rejection"); }
++{ const s = makeStore(fresh); assert.equal(await run(s, { kind: "retry" }), "retry"); assert.deepEqual(s.value, fresh, "kept for the next launch"); }
++{
++  const old = { ...person, createdAt: NOW - PENDING_MAX_AGE_MS - 1 };
++  const s = makeStore(old);
++  let called = false;
++  const r = await retryPendingReferral({ store: s.store, register: async () => { called = true; return { kind: "done" }; }, now: NOW });
++  assert.equal(r, "expired");
++  assert.equal(called, false, "expired referral is not sent");
++  assert.equal(s.value, null);
++}
++{
++  const s = makeStore({ ...person, createdAt: 0 });
++  assert.equal(await run(s, { kind: "done" }), "expired", "corrupt record is dropped");
++}
++{
++  const r = await retryPendingReferral({
++    store: { read: async () => { throw new Error("storage"); }, write: async () => {}, clear: async () => {} },
++    register: async () => ({ kind: "done" }),
++    now: NOW,
++  });
++  assert.equal(r, "none", "unreadable storage never crashes startup");
++}
++
++console.log("referral registration regression tests passed");
+diff --git a/artifacts/rawabi-menu/utils/appearanceCache.ts b/artifacts/rawabi-menu/utils/appearanceCache.ts
+new file mode 100644
+index 0000000..9e01012
+--- /dev/null
++++ b/artifacts/rawabi-menu/utils/appearanceCache.ts
+@@ -0,0 +1,96 @@
++// Last-known brand appearance (theme, accent colour, logo background).
++//
++// The server owns these three values. The app used to read them only from the network at
++// startup and never stored them on a customer's device, so with no internet it fell back to
++// the built-in defaults (a different, beige/brown look). Keeping the last value the server
++// gave on the device removes that dependency. Pure functions, no React / storage, so the
++// startup decision can be tested on its own.
++
++export interface Appearance {
++  bgTheme: string;
++  accentColor: string;
++  logoBg: string;
++}
++
++const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
++
++/** Returns a clean Appearance, or null when the value is missing or malformed. */
++export function parseAppearance(raw: unknown, validThemes: readonly string[]): Appearance | null {
++  if (!raw || typeof raw !== "object") return null;
++  const { bgTheme, accentColor, logoBg } = raw as Record<string, unknown>;
++  if (typeof bgTheme !== "string" || !validThemes.includes(bgTheme)) return null;
++  if (typeof accentColor !== "string" || !HEX_COLOR.test(accentColor)) return null;
++  if (typeof logoBg !== "string" || !HEX_COLOR.test(logoBg)) return null;
++  return { bgTheme, accentColor, logoBg };
++}
++
++export function sameAppearance(a: Appearance | null, b: Appearance | null): boolean {
++  if (!a || !b) return a === b;
++  return a.bgTheme === b.bgTheme && a.accentColor === b.accentColor && a.logoBg === b.logoBg;
++}
++
++export interface StartupDeps {
++  /** Reads the stored last-known appearance (already parsed), null if none. */
++  readCache: () => Promise<Appearance | null>;
++  /** Asks the server. May reject (offline) or resolve with anything. */
++  fetchRemote: () => Promise<unknown>;
++  validThemes: readonly string[];
++  /** How long to wait for the server on a first launch that has nothing stored. */
++  firstLaunchWaitMs: number;
++}
++
++export interface StartupResult {
++  /** Appearance to render with from the first frame; null = use built-in defaults. */
++  initial: Appearance | null;
++  /**
++   * Appearance the server gave later (after `initial` was chosen) that should replace it,
++   * or null. Never rejects. Callers apply it only when it differs from what is on screen.
++   */
++  later: Promise<Appearance | null>;
++  /** The raw server response, when it was already received before `initial` was chosen. */
++  remoteRaw?: unknown;
++}
++
++const NEVER = Symbol("timeout");
++
++/**
++ * Decides what the first frame uses.
++ *  - A stored appearance exists  → render with it immediately; the server answer arrives in `later`.
++ *  - Nothing stored (first launch) → wait briefly for the server so the very first frame is
++ *    already right; if it is slow or offline, start with defaults and let `later` correct it.
++ */
++export async function resolveStartupAppearance(deps: StartupDeps): Promise<StartupResult> {
++  const remote = deps.fetchRemote().then(
++    (raw) => ({ ok: true as const, raw }),
++    () => ({ ok: false as const, raw: undefined }),
++  );
++  const parsedRemote = remote.then((r) => (r.ok ? parseAppearance(r.raw, deps.validThemes) : null));
++
++  let cached: Appearance | null = null;
++  try {
++    cached = await deps.readCache();
++  } catch {
++    cached = null;
++  }
++
++  if (cached) {
++    return { initial: cached, later: parsedRemote };
++  }
++
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  const timeout = new Promise<typeof NEVER>((resolve) => {
++    timer = setTimeout(() => resolve(NEVER), deps.firstLaunchWaitMs);
++  });
++  const first = await Promise.race([remote, timeout]);
++  if (timer) clearTimeout(timer);
++
++  if (first === NEVER) {
++    return { initial: null, later: parsedRemote };
++  }
++  const appearance = first.ok ? parseAppearance(first.raw, deps.validThemes) : null;
++  return {
++    initial: appearance,
++    later: Promise.resolve(null),
++    remoteRaw: first.ok ? first.raw : undefined,
++  };
++}
+diff --git a/artifacts/rawabi-menu/utils/cartQuantity.ts b/artifacts/rawabi-menu/utils/cartQuantity.ts
+new file mode 100644
+index 0000000..3d2d554
+--- /dev/null
++++ b/artifacts/rawabi-menu/utils/cartQuantity.ts
+@@ -0,0 +1,52 @@
++// Quantity controls for menu cards.
++//
++// A menu item that has sizes / options / rice types can sit in the cart on
++// several lines at once (one line per customization). The card only knows the
++// total quantity of the item, so its (−) / (+) buttons need rules for which line
++// they touch. These helpers are pure so they can be tested without React.
++
++export interface QuantityLine {
++  cartKey: string;
++  item: { id: string };
++  quantity: number;
++}
++
++/** cartKey of the only line holding this item, or null if there are none or several. */
++export function findSingleLineKey<T extends QuantityLine>(lines: T[], itemId: string): string | null {
++  let found: string | null = null;
++  for (const line of lines) {
++    if (line.item.id !== itemId) continue;
++    if (found !== null) return null;
++    found = line.cartKey;
++  }
++  return found;
++}
++
++/**
++ * Lowers the item's total quantity by one. The most recently added line of that
++ * item is the one reduced, and it is removed when it reaches zero.
++ */
++export function decrementItemLines<T extends QuantityLine>(lines: T[], itemId: string): T[] {
++  let index = -1;
++  for (let i = lines.length - 1; i >= 0; i -= 1) {
++    if (lines[i].item.id === itemId) {
++      index = i;
++      break;
++    }
++  }
++  if (index < 0) return lines;
++  const target = lines[index];
++  if (target.quantity <= 1) return lines.filter((_, i) => i !== index);
++  return lines.map((line, i) => (i === index ? { ...line, quantity: line.quantity - 1 } : line));
++}
++
++/** Raises one specific line by one. */
++export function incrementLine<T extends QuantityLine>(lines: T[], cartKey: string): T[] {
++  if (!lines.some((line) => line.cartKey === cartKey)) return lines;
++  return lines.map((line) => (line.cartKey === cartKey ? { ...line, quantity: line.quantity + 1 } : line));
++}
++
++/** Total quantity of one menu item across all its cart lines. */
++export function totalQuantityForItem<T extends QuantityLine>(lines: T[], itemId: string): number {
++  return lines.reduce((sum, line) => (line.item.id === itemId ? sum + line.quantity : sum), 0);
++}
+diff --git a/artifacts/rawabi-menu/utils/referralRegistration.ts b/artifacts/rawabi-menu/utils/referralRegistration.ts
+new file mode 100644
+index 0000000..737f97f
+--- /dev/null
++++ b/artifacts/rawabi-menu/utils/referralRegistration.ts
+@@ -0,0 +1,107 @@
++// Registering a referral code for a new customer.
++//
++// The old flow sent the code once, ignored every failure and deleted the stored code right
++// away, so one weak connection (or a sleeping server) silently lost the referral. These
++// helpers tell the three outcomes apart so the caller can retry only when a retry can help.
++// Pure: fetch and storage are passed in, so it is testable without React Native.
++
++export interface PendingReferral {
++  code: string;
++  phone: string;
++  name: string;
++  createdAt: number;
++}
++
++export type RegisterOutcome =
++  | { kind: "done" }
++  | { kind: "rejected"; message: string }
++  | { kind: "retry" };
++
++/** AsyncStorage key of a referral waiting for a retry (Android). */
++export const PENDING_REFERRAL_RETRY_KEY = "@rawabi_pending_referral_v2";
++
++export const PENDING_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
++
++/** Trim, uppercase and drop spaces / dashes people add when typing or pasting a code. */
++export function normalizeReferralCode(input: string | null | undefined): string {
++  return (input ?? "").toUpperCase().replace(/[\s\-_]/g, "");
++}
++
++/** The server only accepts codes that start with REF. */
++export function looksLikeReferralCode(code: string): boolean {
++  return /^REF[A-Z0-9]{2,}$/.test(code);
++}
++
++type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{
++  status: number;
++  json: () => Promise<unknown>;
++}>;
++
++export async function registerReferral(
++  fetchFn: FetchLike,
++  apiBase: string,
++  p: { code: string; phone: string; name: string },
++): Promise<RegisterOutcome> {
++  let res: Awaited<ReturnType<FetchLike>>;
++  try {
++    res = await fetchFn(`${apiBase}/api/referrals/register`, {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ referralCode: p.code, referredPhone: p.phone, referredName: p.name }),
++    });
++  } catch {
++    return { kind: "retry" };
++  }
++
++  // 200 = already referred before, 201 = registered now. Both mean the work is done.
++  if (res.status === 200 || res.status === 201) return { kind: "done" };
++
++  // 400 bad / own code, 403 referrals switched off, 404 unknown code: retrying cannot help.
++  if (res.status === 400 || res.status === 403 || res.status === 404) {
++    let message = "";
++    try {
++      const body = (await res.json()) as { error?: unknown };
++      if (typeof body?.error === "string") message = body.error;
++    } catch {}
++    return { kind: "rejected", message: message || "تعذّر تسجيل كود الإحالة" };
++  }
++
++  // 429 / 5xx / anything unexpected (server waking up, overloaded): try again later.
++  return { kind: "retry" };
++}
++
++export function isPendingExpired(p: PendingReferral, now: number): boolean {
++  return !(p.createdAt > 0) || now - p.createdAt > PENDING_MAX_AGE_MS;
++}
++
++export interface PendingStore {
++  read: () => Promise<PendingReferral | null>;
++  write: (p: PendingReferral) => Promise<void>;
++  clear: () => Promise<void>;
++}
++
++/**
++ * Tries a stored referral again (called when the app starts). Keeps it only while a later
++ * attempt can still succeed.
++ */
++export async function retryPendingReferral(deps: {
++  store: PendingStore;
++  register: (p: { code: string; phone: string; name: string }) => Promise<RegisterOutcome>;
++  now: number;
++}): Promise<"none" | "done" | "rejected" | "retry" | "expired"> {
++  let pending: PendingReferral | null = null;
++  try {
++    pending = await deps.store.read();
++  } catch {
++    return "none";
++  }
++  if (!pending) return "none";
++  if (isPendingExpired(pending, deps.now)) {
++    await deps.store.clear().catch(() => {});
++    return "expired";
++  }
++  const outcome = await deps.register(pending);
++  if (outcome.kind === "retry") return "retry";
++  await deps.store.clear().catch(() => {});
++  return outcome.kind;
++}
