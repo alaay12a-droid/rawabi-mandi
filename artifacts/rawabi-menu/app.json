@@ -28,7 +28,7 @@
     },
     "android": {
       "package": "com.rwabi.almndi",
-      "versionCode": 36,
+      "versionCode": 37,
       "googleServicesFile": "./google-services.json",
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive_icon.png",
