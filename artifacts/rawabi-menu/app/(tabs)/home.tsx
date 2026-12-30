@@ -20,6 +20,7 @@ import { useLanguage } from "@/context/LanguageContext";
 import { useAppTexts } from "@/hooks/useAppTexts";
 import { useMenu } from "@/hooks/useMenu";
 import { useBanners } from "@/hooks/useBanners";
+import { useOrderType } from "@/hooks/useOrderType";
 import { MenuItemCard } from "@/components/MenuItemCard";
 import { ProductDetailSheet } from "@/components/ProductDetailSheet";
 import { BannerCarousel } from "@/components/BannerCarousel";
@@ -37,7 +38,6 @@ const F = {
 const BRANCH_ADDRESS = "تبوك — حي الروضة";
 const BRANCH_MAPS_URL = "https://maps.google.com/?q=تبوك+حي+الروضة+روابي+المندي";
 
-type OrderMode = "delivery" | "pickup";
 type RawItem = MenuItem & { available?: boolean; nameEn?: string; descriptionEn?: string; stock?: number | null };
 
 // ── Flat list entry types for virtualization ──────────────────────────────
@@ -103,7 +103,7 @@ export default function HomeScreen() {
   const qtyMapRef = useRef(qtyMap);
   qtyMapRef.current = qtyMap;
 
-  const [orderMode, setOrderMode] = useState<OrderMode>("delivery");
+  const [orderMode, setOrderMode] = useOrderType();
   const [search, setSearch] = useState("");
   const [selectedItem, setSelectedItem] = useState<RawItem | null>(null);
   const handleSelectItem = useCallback((item: RawItem) => setSelectedItem(item), []);

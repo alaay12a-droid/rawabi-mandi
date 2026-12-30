@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef } from "react";
 import {
   View,
   Text,
@@ -6,6 +6,8 @@ import {
   Modal,
   ScrollView,
   StyleSheet,
+  Platform,
+  Alert,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Image } from "expo-image";
@@ -74,6 +76,17 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
   // selectedOptions: map of groupName → chosen choice name
   const [selectedOptions, setSelectedOptions] = useState<Record<string, string>>({});
 
+  // iOS only: auto-scroll between customization sections
+  const scrollRef = useRef<ScrollView>(null);
+  const riceY = useRef<number | null>(null);
+  const addonsY = useRef<number | null>(null);
+  const scrollOnOpen = useRef(false);
+
+  const scrollToSection = (y: number | null) => {
+    if (Platform.OS !== "ios" || y === null) return;
+    scrollRef.current?.scrollTo({ y, animated: true });
+  };
+
   // Enabled sizes from DB (prices already in SAR from useMenu hook)
   const enabledDbSizes = item?.sizes?.filter(s => s.enabled) ?? [];
   const hasDbSizes = enabledDbSizes.length > 0;
@@ -119,6 +132,14 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
     }
   }, [visible, item?.id, menuItems]);
 
+  // Items without a size selector jump to rice as soon as the sheet opens.
+  // With a size selector we wait for the tap, so the sizes are not skipped.
+  useLayoutEffect(() => {
+    riceY.current = null;
+    addonsY.current = null;
+    scrollOnOpen.current = visible;
+  }, [visible, item?.id]);
+
   if (!item) return null;
 
   const showCustomization = itemNeedsCustomization(item);
@@ -154,6 +175,13 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
   const priceStr = (v: number) => v % 1 === 0 ? v.toString() : v.toFixed(1);
 
   const handleAdd = () => {
+    // iOS only: rice is mandatory when the item has rice types; additions stay optional.
+    if (Platform.OS === "ios" && hasDbRiceTypes && !selectedDbRice) {
+      Alert.alert("اختر نوع الرز", "يرجى اختيار نوع الرز قبل إضافة الوجبة إلى السلة.", [{ text: "حسناً" }]);
+      scrollToSection(riceY.current);
+      return;
+    }
+
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
     let sizeLabel: string | undefined;
@@ -218,6 +246,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
           </View>
 
           <ScrollView
+            ref={scrollRef}
             contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 18, paddingBottom: 148, gap: 18 }}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
@@ -281,7 +310,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
                     return (
                       <TouchableOpacity
                         key={i}
-                        onPress={() => { setDbSizeIdx(i); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); }}
+                        onPress={() => { setDbSizeIdx(i); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); scrollToSection(riceY.current ?? addonsY.current); }}
                         style={[
                           styles.sizeBtn,
                           {
@@ -315,7 +344,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
                     return (
                       <TouchableOpacity
                         key={i}
-                        onPress={() => { setLinkedChickenSizeIdx(i); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); }}
+                        onPress={() => { setLinkedChickenSizeIdx(i); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); scrollToSection(riceY.current ?? addonsY.current); }}
                         style={[
                           styles.sizeBtn,
                           {
@@ -394,7 +423,17 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
 
             {/* ── Rice Type (DB-driven or legacy hardcoded) ── */}
             {showRiceOptions && (
-              <View style={{ gap: 10 }}>
+              <View
+                style={{ gap: 10 }}
+                onLayout={(e) => {
+                  riceY.current = e.nativeEvent.layout.y;
+                  if (scrollOnOpen.current && !hasDbSizes && !hasLinkedChickenSizes) {
+                    scrollOnOpen.current = false;
+                    // Wait for the modal slide-in to finish
+                    setTimeout(() => scrollToSection(riceY.current), 350);
+                  }
+                }}
+              >
                 <Text style={[styles.sectionTitle, { color: colors.foreground }]}>أنواع الأرز</Text>
                 {hasDbRiceTypes
                   ? dbRiceTypes.map((opt) => {
@@ -402,7 +441,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
                       return (
                         <TouchableOpacity
                           key={opt.name}
-                          onPress={() => { setDbRiceTypeName(opt.name); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); }}
+                          onPress={() => { setDbRiceTypeName(opt.name); Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); scrollToSection(addonsY.current); }}
                           style={styles.optionRow}
                           activeOpacity={0.7}
                         >
@@ -448,7 +487,7 @@ export function ProductDetailSheet({ item, menuItems = EMPTY_MENU_ITEMS, visible
 
             {/* ── Add-ons (DB-driven or legacy hardcoded) ── */}
             {showAddons && (
-              <View style={{ gap: 10 }}>
+              <View style={{ gap: 10 }} onLayout={(e) => { addonsY.current = e.nativeEvent.layout.y; }}>
                 <Text style={[styles.sectionTitle, { color: colors.foreground }]}>الإضافات</Text>
                 {hasDbAdditions
                   ? dbAdditions.map((opt) => {

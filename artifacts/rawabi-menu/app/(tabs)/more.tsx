@@ -395,17 +395,21 @@ export default function MoreScreen() {
           روابي المندي • نسخة 1.0
         </Text>
 
-        {/* ── بواسطة ── */}
-        <View style={{ alignItems: "center", marginTop: 12, marginBottom: 20, gap: 4 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text style={{ color: colors.mutedForeground, fontFamily: F.regular, fontSize: 12 }}>بواسطة</Text>
-            <Image
-              source={require("@/assets/images/alaa-logo-nobg.png")}
-              style={{ width: 90, height: 90 }}
-              resizeMode="contain"
-            />
-          </View>
-        </View>
+        {/* ── بواسطة چڤن JIVEN ── */}
+        <TouchableOpacity
+          onPress={() => Linking.openURL("https://jolly-pine-46a5.021837ala.workers.dev/").catch(() => {})}
+          activeOpacity={0.7}
+          accessibilityRole="link"
+          accessibilityLabel="بواسطة چڤن JIVEN"
+          style={{ alignSelf: "center", alignItems: "center", marginTop: 12, marginBottom: 20, gap: 6, paddingHorizontal: 16 }}
+        >
+          <Image
+            source={require("@/assets/images/jiven-logo.png")}
+            style={{ width: 64, height: 64 }}
+            resizeMode="contain"
+          />
+          <Text style={{ color: colors.mutedForeground, fontFamily: F.regular, fontSize: 12 }}>بواسطة چڤن JIVEN</Text>
+        </TouchableOpacity>
       </ScrollView>
 
       {/* ── Support Chat Modal ── */}

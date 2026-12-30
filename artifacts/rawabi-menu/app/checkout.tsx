@@ -34,6 +34,7 @@ import { useTranslation } from "@/hooks/useTranslation";
 import { useLanguage } from "@/context/LanguageContext";
 import { useUIDensity } from "@/hooks/useUIDensity";
 import { MapPickerModal } from "@/components/MapPickerModal";
+import { useOrderType } from "@/hooks/useOrderType";
 import BranchPickerModal, { type PickerBranch } from "@/components/BranchPickerModal";
 
 const F = {
@@ -77,7 +78,7 @@ export default function CheckoutScreen() {
   const [appliedCodeLabel, setAppliedCodeLabel] = useState("");
   const [appliedCodeId, setAppliedCodeId] = useState<number | null>(null);
   const [promoError, setPromoError] = useState("");
-  const [orderType, setOrderType] = useState<"delivery" | "pickup">("delivery");
+  const [orderType, setOrderType] = useOrderType();
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("cash");
 
   // ── Branch selection ───────────────────────────────────────────────────────
@@ -90,6 +91,12 @@ export default function CheckoutScreen() {
       setBranches(active);
     }).catch(() => {});
   }, []);
+  // iOS only: with a single active branch there is nothing to ask for pickup
+  useEffect(() => {
+    if (Platform.OS === "ios" && orderType === "pickup" && branches.length === 1 && !selectedBranch) {
+      setSelectedBranch(branches[0]);
+    }
+  }, [orderType, branches, selectedBranch]);
   const [loading, setLoading] = useState(false);
   const [locationUrl, setLocationUrl] = useState<string | null>(null);
   const [locationLoading, setLocationLoading] = useState(false);
@@ -440,7 +447,8 @@ export default function CheckoutScreen() {
           orderType === "delivery"
             ? "🚗 توصيل"
             : selectedBranch
-              ? `🏪 استلام من فرع: ${selectedBranch.name}`
+              // The cashier screen matches the exact phrase "استلام من الفرع"
+              ? `🏪 استلام من الفرع: ${selectedBranch.name}`
               : "🏪 استلام من الفرع",
           paymentMethod === "wallet" ? "💰 محفظة" : null,
           appliedDiscount > 0 ? `🏷️ خصم ${appliedDiscount} ر.س (${appliedCodeLabel})` : null,
